@@ -20,6 +20,8 @@ Thumbs.db
 *.png
 *.jpg
 
+*.docx
+
 .vscode/
 Instruction.txt
 
