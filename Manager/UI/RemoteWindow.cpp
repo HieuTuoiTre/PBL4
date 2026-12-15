@@ -70,6 +70,10 @@ namespace {
         return (int)std::round(46.0f * GetDpiScale(hwnd));
     }
 
+    constexpr UINT_PTR TIMER_FPS_ID = 1;
+    constexpr UINT_PTR TIMER_BTN_FLASH_ID = 2;
+    constexpr UINT_PTR TIMER_AUDIO_FLASH_ID = 1;
+
     enum ToolbarButtonId {
         BTN_NONE = 0,
         BTN_MODE,
@@ -79,9 +83,14 @@ namespace {
         BTN_CHAT,
         BTN_FILE_EXP,
         BTN_TASK_MGR,
-        BTN_MUTE,
-        BTN_VOL_DOWN,
-        BTN_VOL_UP
+        BTN_MUTE
+    };
+
+    enum AudioPopupItem {
+        AUDIO_NONE = 0,
+        AUDIO_VOL_UP,
+        AUDIO_VOL_DOWN,
+        AUDIO_MUTE
     };
 
     struct ToolbarButton {
@@ -92,15 +101,23 @@ namespace {
         bool isSpecial;
     };
 
-    ToolbarButtonId g_hoveredBtn = BTN_NONE;
     ToolbarButtonId g_pressedBtn = BTN_NONE;
-    bool g_trackingMouseLeave = false;
+    ToolbarButtonId g_flashBtn = BTN_NONE;
+
+    HWND g_hAudioPopup = NULL;
+    AudioPopupItem g_audioPressedItem = AUDIO_NONE;
+    AudioPopupItem g_audioFlashItem = AUDIO_NONE;
+    uint64_t g_audioPopupHiddenMs = 0;
+    bool g_audioSuppressToggle = false;
 
     bool g_isFullscreen = false;
     WINDOWPLACEMENT g_prevPlacement = { sizeof(WINDOWPLACEMENT) };
     LONG_PTR g_prevStyle = 0;
 
     void ToggleFullscreenInternal(HWND hwnd);
+    void HideAudioPopup();
+    void DestroyAudioPopup();
+    void RefreshAudioPopup();
 
     void AddRoundRectPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius) {
         float d = radius * 2.0f;
@@ -112,6 +129,32 @@ namespace {
         path.AddArc(rect.X + rect.Width - d, rect.Y + rect.Height - d, d, d, 0.0f, 90.0f);
         path.AddArc(rect.X, rect.Y + rect.Height - d, d, d, 90.0f, 90.0f);
         path.CloseFigure();
+    }
+
+    void DrawSoftGlow(Gdiplus::Graphics& g, const Gdiplus::RectF& rect, float radius, Gdiplus::Color rgb, float scale) {
+        const float expands[3] = { 1.4f, 2.8f, 4.2f };
+        const BYTE alphas[3] = { 62, 30, 13 };
+        Gdiplus::GraphicsPath glowPath;
+        for (int i = 0; i < 3; ++i) {
+            float e = expands[i] * scale;
+            Gdiplus::RectF gr(rect.X - e, rect.Y - e, rect.Width + e * 2.0f, rect.Height + e * 2.0f);
+            AddRoundRectPath(glowPath, gr, radius + e * 0.6f);
+            Gdiplus::Pen glowPen(Gdiplus::Color(alphas[i], rgb.GetR(), rgb.GetG(), rgb.GetB()), 1.4f * scale);
+            g.DrawPath(&glowPen, &glowPath);
+        }
+    }
+
+    bool IsAudioPopupOpen() {
+        return g_hAudioPopup && IsWindow(g_hAudioPopup) && IsWindowVisible(g_hAudioPopup);
+    }
+
+    void InvalidateToolbar() {
+        if (!g_hwnd || !IsWindow(g_hwnd)) return;
+        RECT r;
+        GetClientRect(g_hwnd, &r);
+        RECT tbRect = { 0, 0, r.right, GetToolbarHeight(g_hwnd) };
+        InvalidateRect(g_hwnd, &tbRect, FALSE);
+        UpdateWindow(g_hwnd);
     }
 
     std::vector<ToolbarButton> BuildToolbarButtons(HWND hwnd, int clientWidth, int tbHeight) {
@@ -160,21 +203,9 @@ namespace {
 
         bool isMuted = AudioPlayer::IsMuted();
         std::wstring muteText = isMuted ? L"Tắt tiếng" : L"Âm thanh";
-        float btnMuteW = (float)std::round(106.0f * scale);
+        float btnMuteW = (float)std::round(108.0f * scale);
         buttons.push_back({ BTN_MUTE, Gdiplus::RectF(curX, btnY, btnMuteW, btnHeight), muteText, L"Ctrl+M", isMuted });
         curX += btnMuteW + gap;
-
-        float btnVolMiniW = (float)std::round(26.0f * scale);
-        buttons.push_back({ BTN_VOL_DOWN, Gdiplus::RectF(curX, btnY, btnVolMiniW, btnHeight), L"−", L"", false });
-        curX += btnVolMiniW + 2.0f * scale;
-
-        int volPercent = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
-        float lblVolW = (float)std::round(44.0f * scale);
-        buttons.push_back({ BTN_NONE, Gdiplus::RectF(curX, btnY, lblVolW, btnHeight), std::to_wstring(volPercent) + L"%", L"", false });
-        curX += lblVolW + 2.0f * scale;
-
-        buttons.push_back({ BTN_VOL_UP, Gdiplus::RectF(curX, btnY, btnVolMiniW, btnHeight), L"+", L"", false });
-        curX += btnVolMiniW + gap;
 
         return buttons;
     }
@@ -239,41 +270,51 @@ namespace {
                 continue;
             }
 
-            bool isHovered = (g_hoveredBtn == btn.id);
-            bool isPressed = (g_pressedBtn == btn.id);
+            bool isGlowing = (g_pressedBtn == btn.id || g_flashBtn == btn.id);
 
             Gdiplus::Color fillColor;
             Gdiplus::Color borderColor;
             Gdiplus::Color textColor;
+            Gdiplus::Color glowColor(255, 147, 197, 253);
 
             if (btn.id == BTN_MODE) {
                 bool isCtrl = InputHandler::IsControlling();
                 if (isCtrl) {
-                    fillColor = isPressed ? Gdiplus::Color(255, 14, 52, 28) : (isHovered ? Gdiplus::Color(255, 20, 68, 36) : Gdiplus::Color(255, 16, 58, 31));
-                    borderColor = Gdiplus::Color(255, 34, 197, 94);
-                    textColor = Gdiplus::Color(255, 134, 239, 172);
+                    fillColor = isGlowing ? Gdiplus::Color(255, 26, 86, 48) : Gdiplus::Color(255, 16, 58, 31);
+                    borderColor = isGlowing ? Gdiplus::Color(255, 110, 231, 183) : Gdiplus::Color(255, 34, 197, 94);
+                    textColor = isGlowing ? Gdiplus::Color(255, 220, 252, 231) : Gdiplus::Color(255, 134, 239, 172);
+                    glowColor = Gdiplus::Color(255, 74, 222, 128);
                 } else {
-                    fillColor = isPressed ? Gdiplus::Color(255, 30, 32, 38) : (isHovered ? Gdiplus::Color(255, 50, 53, 64) : Gdiplus::Color(255, 38, 40, 48));
-                    borderColor = Gdiplus::Color(255, 75, 80, 95);
-                    textColor = Gdiplus::Color(255, 160, 165, 180);
+                    fillColor = isGlowing ? Gdiplus::Color(255, 58, 62, 76) : Gdiplus::Color(255, 38, 40, 48);
+                    borderColor = isGlowing ? Gdiplus::Color(255, 147, 197, 253) : Gdiplus::Color(255, 75, 80, 95);
+                    textColor = isGlowing ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 160, 165, 180);
                 }
             } else if (btn.id == BTN_MUTE && AudioPlayer::IsMuted()) {
-                fillColor = isPressed ? Gdiplus::Color(255, 60, 20, 20) : (isHovered ? Gdiplus::Color(255, 80, 28, 28) : Gdiplus::Color(255, 68, 24, 24));
-                borderColor = Gdiplus::Color(255, 239, 68, 68);
-                textColor = Gdiplus::Color(255, 252, 165, 165);
+                fillColor = isGlowing ? Gdiplus::Color(255, 98, 34, 34) : Gdiplus::Color(255, 68, 24, 24);
+                borderColor = isGlowing ? Gdiplus::Color(255, 252, 165, 165) : Gdiplus::Color(255, 239, 68, 68);
+                textColor = isGlowing ? Gdiplus::Color(255, 254, 226, 226) : Gdiplus::Color(255, 252, 165, 165);
+                glowColor = Gdiplus::Color(255, 248, 113, 113);
+            } else if (btn.id == BTN_MUTE && IsAudioPopupOpen()) {
+                fillColor = isGlowing ? Gdiplus::Color(255, 54, 64, 92) : Gdiplus::Color(255, 38, 46, 68);
+                borderColor = isGlowing ? Gdiplus::Color(255, 147, 197, 253) : Gdiplus::Color(255, 96, 165, 250);
+                textColor = Gdiplus::Color(255, 255, 255, 255);
             } else if (btn.id == BTN_CHAT && btn.isSpecial) {
-                fillColor = isPressed ? Gdiplus::Color(255, 30, 58, 138) : (isHovered ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 29, 78, 216));
-                borderColor = Gdiplus::Color(255, 96, 165, 250);
+                fillColor = isGlowing ? Gdiplus::Color(255, 59, 130, 246) : Gdiplus::Color(255, 29, 78, 216);
+                borderColor = isGlowing ? Gdiplus::Color(255, 191, 219, 254) : Gdiplus::Color(255, 96, 165, 250);
                 textColor = Gdiplus::Color(255, 255, 255, 255);
             } else {
-                fillColor = isPressed ? Gdiplus::Color(255, 28, 30, 36) : (isHovered ? Gdiplus::Color(255, 52, 55, 66) : Gdiplus::Color(255, 38, 40, 48));
-                borderColor = isHovered ? Gdiplus::Color(255, 85, 90, 108) : Gdiplus::Color(255, 58, 61, 74);
-                textColor = isHovered ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 220, 224, 232);
+                fillColor = isGlowing ? Gdiplus::Color(255, 58, 62, 76) : Gdiplus::Color(255, 38, 40, 48);
+                borderColor = isGlowing ? Gdiplus::Color(255, 147, 197, 253) : Gdiplus::Color(255, 58, 61, 74);
+                textColor = isGlowing ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 220, 224, 232);
+            }
+
+            if (isGlowing) {
+                DrawSoftGlow(g, btn.rect, radius, glowColor, scale);
             }
 
             Gdiplus::SolidBrush fillBrush(fillColor);
             g.FillPath(&fillBrush, &path);
-            Gdiplus::Pen pen(borderColor, 1.0f);
+            Gdiplus::Pen pen(borderColor, isGlowing ? 1.2f : 1.0f);
             g.DrawPath(&pen, &path);
 
             Gdiplus::SolidBrush textBrush(textColor);
@@ -354,6 +395,362 @@ namespace {
 
         Gdiplus::Graphics targetG(hdc);
         targetG.DrawImage(&memBmp, 0, 0, width, tbHeight);
+    }
+
+    void GetAudioPopupItemRects(float scale, Gdiplus::RectF& rcUp, Gdiplus::RectF& rcDown, Gdiplus::RectF& rcMute) {
+        float pad = 12.0f * scale;
+        float itemW = 190.0f * scale;
+        float itemH = 34.0f * scale;
+        rcUp = Gdiplus::RectF(pad, 50.0f * scale, itemW, itemH);
+        rcDown = Gdiplus::RectF(pad, 90.0f * scale, itemW, itemH);
+        rcMute = Gdiplus::RectF(pad, 138.0f * scale, itemW, itemH);
+    }
+
+    AudioPopupItem HitTestAudioPopup(HWND hwnd, int x, int y) {
+        float scale = GetDpiScale(hwnd);
+        Gdiplus::RectF rcUp, rcDown, rcMute;
+        GetAudioPopupItemRects(scale, rcUp, rcDown, rcMute);
+        Gdiplus::PointF pt((float)x, (float)y);
+        if (rcUp.Contains(pt)) return AUDIO_VOL_UP;
+        if (rcDown.Contains(pt)) return AUDIO_VOL_DOWN;
+        if (rcMute.Contains(pt)) return AUDIO_MUTE;
+        return AUDIO_NONE;
+    }
+
+    bool IsCursorOverAudioButton() {
+        if (!g_hwnd || !IsWindow(g_hwnd)) return false;
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(g_hwnd, &pt);
+        RECT r;
+        GetClientRect(g_hwnd, &r);
+        int tbH = GetToolbarHeight(g_hwnd);
+        return HitTestToolbar(g_hwnd, pt.x, pt.y, r.right, tbH) == BTN_MUTE;
+    }
+
+    void HideAudioPopup() {
+        if (g_hAudioPopup && IsWindow(g_hAudioPopup)) {
+            KillTimer(g_hAudioPopup, TIMER_AUDIO_FLASH_ID);
+            bool wasVisible = IsWindowVisible(g_hAudioPopup) != FALSE;
+            g_audioPressedItem = AUDIO_NONE;
+            g_audioFlashItem = AUDIO_NONE;
+            ShowWindow(g_hAudioPopup, SW_HIDE);
+            if (wasVisible) {
+                if (IsCursorOverAudioButton()) {
+                    g_audioPopupHiddenMs = GetTickCount64();
+                } else {
+                    g_audioPopupHiddenMs = 0;
+                }
+                InvalidateToolbar();
+            }
+        }
+    }
+
+    void DestroyAudioPopup() {
+        if (g_hAudioPopup && IsWindow(g_hAudioPopup)) {
+            KillTimer(g_hAudioPopup, TIMER_AUDIO_FLASH_ID);
+            DestroyWindow(g_hAudioPopup);
+        }
+        g_hAudioPopup = NULL;
+        g_audioPressedItem = AUDIO_NONE;
+        g_audioFlashItem = AUDIO_NONE;
+    }
+
+    void RefreshAudioPopup() {
+        if (IsAudioPopupOpen()) {
+            InvalidateRect(g_hAudioPopup, NULL, FALSE);
+            UpdateWindow(g_hAudioPopup);
+        }
+    }
+
+    void RenderAudioPopup(HWND hwnd, HDC hdc) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) return;
+
+        float scale = GetDpiScale(hwnd);
+        Gdiplus::Bitmap memBmp(w, h, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&memBmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        float outerR = 10.0f * scale;
+        Gdiplus::RectF bgRect(0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f);
+        Gdiplus::GraphicsPath bgPath;
+        AddRoundRectPath(bgPath, bgRect, outerR);
+        Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 26, 28, 35));
+        g.FillPath(&bgBrush, &bgPath);
+        Gdiplus::Pen bgBorder(Gdiplus::Color(255, 62, 66, 80), 1.0f);
+        g.DrawPath(&bgBorder, &bgPath);
+
+        bool isMuted = AudioPlayer::IsMuted();
+        int volPercent = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
+        if (volPercent < 0) volPercent = 0;
+        if (volPercent > 100) volPercent = 100;
+
+        float pad = 12.0f * scale;
+        float innerW = 190.0f * scale;
+
+        Gdiplus::FontFamily ff(L"Segoe UI");
+        Gdiplus::Font fontLbl(&ff, 11.5f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fontVal(&ff, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fontItem(&ff, 12.5f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fontSign(&ff, 14.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        Gdiplus::StringFormat sfLeft;
+        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::StringFormat sfRight;
+        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::SolidBrush lblBrush(Gdiplus::Color(255, 148, 163, 184));
+        Gdiplus::SolidBrush valBrush(isMuted ? Gdiplus::Color(255, 252, 165, 165) : Gdiplus::Color(255, 226, 232, 240));
+        Gdiplus::RectF hdrRect(pad, 10.0f * scale, innerW, 18.0f * scale);
+        g.DrawString(L"Âm lượng", -1, &fontLbl, hdrRect, &sfLeft, &lblBrush);
+        std::wstring valStr = isMuted ? L"Đã tắt" : (std::to_wstring(volPercent) + L"%");
+        g.DrawString(valStr.c_str(), -1, &fontVal, hdrRect, &sfRight, &valBrush);
+
+        float barY = 33.0f * scale;
+        float barH = 6.0f * scale;
+        Gdiplus::RectF trackRect(pad, barY, innerW, barH);
+        Gdiplus::GraphicsPath trackPath;
+        AddRoundRectPath(trackPath, trackRect, barH / 2.0f);
+        Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 42, 45, 56));
+        g.FillPath(&trackBrush, &trackPath);
+
+        float fillW = isMuted ? 0.0f : (innerW * (float)volPercent / 100.0f);
+        if (fillW > 0.0f) {
+            if (fillW < barH) fillW = barH;
+            if (fillW > innerW) fillW = innerW;
+            Gdiplus::RectF fillRect(pad, barY, fillW, barH);
+            Gdiplus::GraphicsPath fillPath;
+            AddRoundRectPath(fillPath, fillRect, barH / 2.0f);
+            Gdiplus::SolidBrush barBrush(Gdiplus::Color(255, 59, 130, 246));
+            g.FillPath(&barBrush, &fillPath);
+        }
+
+        Gdiplus::RectF rcUp, rcDown, rcMute;
+        GetAudioPopupItemRects(scale, rcUp, rcDown, rcMute);
+
+        auto drawRow = [&](AudioPopupItem item, const Gdiplus::RectF& rect, UiIcons::IconId icon, const wchar_t* label, const wchar_t* sign, bool isDanger, bool isSuccess) {
+            bool isGlowing = (g_audioPressedItem == item || g_audioFlashItem == item);
+            float r = 6.0f * scale;
+            Gdiplus::Color fill(255, 38, 40, 48);
+            Gdiplus::Color border(255, 58, 61, 74);
+            Gdiplus::Color text(255, 226, 232, 240);
+            Gdiplus::Color signCol(255, 148, 163, 184);
+            Gdiplus::Color glow(255, 147, 197, 253);
+
+            if (isDanger) {
+                fill = isGlowing ? Gdiplus::Color(255, 98, 34, 34) : Gdiplus::Color(255, 62, 26, 28);
+                border = isGlowing ? Gdiplus::Color(255, 252, 165, 165) : Gdiplus::Color(255, 127, 45, 48);
+                text = isGlowing ? Gdiplus::Color(255, 254, 226, 226) : Gdiplus::Color(255, 252, 165, 165);
+                glow = Gdiplus::Color(255, 248, 113, 113);
+            } else if (isSuccess) {
+                fill = isGlowing ? Gdiplus::Color(255, 26, 86, 48) : Gdiplus::Color(255, 16, 58, 31);
+                border = isGlowing ? Gdiplus::Color(255, 110, 231, 183) : Gdiplus::Color(255, 34, 197, 94);
+                text = isGlowing ? Gdiplus::Color(255, 220, 252, 231) : Gdiplus::Color(255, 134, 239, 172);
+                glow = Gdiplus::Color(255, 74, 222, 128);
+            } else if (isGlowing) {
+                fill = Gdiplus::Color(255, 58, 62, 76);
+                border = Gdiplus::Color(255, 147, 197, 253);
+                text = Gdiplus::Color(255, 255, 255, 255);
+                signCol = Gdiplus::Color(255, 226, 232, 240);
+            }
+
+            if (isGlowing) {
+                DrawSoftGlow(g, rect, r, glow, scale);
+            }
+
+            Gdiplus::GraphicsPath rp;
+            AddRoundRectPath(rp, rect, r);
+            Gdiplus::SolidBrush fb(fill);
+            g.FillPath(&fb, &rp);
+            Gdiplus::Pen bp(border, isGlowing ? 1.2f : 1.0f);
+            g.DrawPath(&bp, &rp);
+
+            float iconSz = 16.0f * scale;
+            UiIcons::Draw(g, icon, rect.X + 10.0f * scale, rect.Y + (rect.Height - iconSz) / 2.0f, iconSz, iconSz);
+
+            Gdiplus::SolidBrush tb(text);
+            Gdiplus::RectF tr(rect.X + 34.0f * scale, rect.Y, rect.Width - 60.0f * scale, rect.Height);
+            g.DrawString(label, -1, &fontItem, tr, &sfLeft, &tb);
+
+            if (sign && sign[0] != L'\0') {
+                Gdiplus::SolidBrush sb(signCol);
+                Gdiplus::RectF sr(rect.X, rect.Y, rect.Width - 11.0f * scale, rect.Height);
+                g.DrawString(sign, -1, &fontSign, sr, &sfRight, &sb);
+            }
+        };
+
+        drawRow(AUDIO_VOL_UP, rcUp, UiIcons::ICON_VOLUME_ON, L"Tăng âm lượng", L"+", false, false);
+        drawRow(AUDIO_VOL_DOWN, rcDown, UiIcons::ICON_VOLUME_LOW, L"Giảm âm lượng", L"−", false, false);
+
+        Gdiplus::Pen sepPen(Gdiplus::Color(255, 48, 52, 64), 1.0f);
+        g.DrawLine(&sepPen, pad, 131.0f * scale, pad + innerW, 131.0f * scale);
+
+        if (isMuted) {
+            drawRow(AUDIO_MUTE, rcMute, UiIcons::ICON_VOLUME_ON, L"Bật tiếng", L"", false, true);
+        } else {
+            drawRow(AUDIO_MUTE, rcMute, UiIcons::ICON_VOLUME_MUTE, L"Tắt tiếng", L"", true, false);
+        }
+
+        Gdiplus::Graphics targetG(hdc);
+        targetG.DrawImage(&memBmp, 0, 0, w, h);
+    }
+
+    LRESULT CALLBACK AudioPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RenderAudioPopup(hwnd, hdc);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+
+            case WM_SETCURSOR:
+                SetCursor(LoadCursor(NULL, IDC_ARROW));
+                return TRUE;
+
+            case WM_TIMER: {
+                if (wp == TIMER_AUDIO_FLASH_ID) {
+                    KillTimer(hwnd, TIMER_AUDIO_FLASH_ID);
+                    g_audioFlashItem = AUDIO_NONE;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    UpdateWindow(hwnd);
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_LBUTTONDOWN: {
+                int x = (short)LOWORD(lp);
+                int y = (short)HIWORD(lp);
+                AudioPopupItem hit = HitTestAudioPopup(hwnd, x, y);
+                if (hit != AUDIO_NONE) {
+                    g_audioPressedItem = hit;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
+
+            case WM_LBUTTONUP: {
+                int x = (short)LOWORD(lp);
+                int y = (short)HIWORD(lp);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (g_audioPressedItem != AUDIO_NONE) {
+                    AudioPopupItem hit = HitTestAudioPopup(hwnd, x, y);
+                    if (hit == g_audioPressedItem) {
+                        g_audioFlashItem = hit;
+                        SetTimer(hwnd, TIMER_AUDIO_FLASH_ID, 140, NULL);
+                        if (hit == AUDIO_VOL_UP) {
+                            AudioPlayer::IncreaseVolume();
+                        } else if (hit == AUDIO_VOL_DOWN) {
+                            AudioPlayer::DecreaseVolume();
+                        } else if (hit == AUDIO_MUTE) {
+                            AudioPlayer::ToggleMute();
+                            InvalidateToolbar();
+                        }
+                    }
+                    g_audioPressedItem = AUDIO_NONE;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
+
+            case WM_KEYDOWN: {
+                if (wp == VK_ESCAPE) {
+                    HideAudioPopup();
+                    if (g_hwnd && IsWindow(g_hwnd)) SetFocus(g_hwnd);
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_ACTIVATE: {
+                if (LOWORD(wp) == WA_INACTIVE) {
+                    HideAudioPopup();
+                }
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void ShowAudioPopup(HWND owner) {
+        if (!owner || !IsWindow(owner)) return;
+        float scale = GetDpiScale(owner);
+        int tbH = GetToolbarHeight(owner);
+        RECT cr;
+        GetClientRect(owner, &cr);
+        auto buttons = BuildToolbarButtons(owner, cr.right, tbH);
+        Gdiplus::RectF anchor;
+        bool found = false;
+        for (const auto& b : buttons) {
+            if (b.id == BTN_MUTE) {
+                anchor = b.rect;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+
+        int popW = (int)std::round(214.0f * scale);
+        int popH = (int)std::round(184.0f * scale);
+
+        POINT pt = { (LONG)std::round(anchor.X), (LONG)std::round(anchor.GetBottom() + 6.0f * scale) };
+        ClientToScreen(owner, &pt);
+        int popX = pt.x;
+        int popY = pt.y;
+
+        HMONITOR hMon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfoW(hMon, &mi)) {
+            int margin = (int)std::round(8.0f * scale);
+            if (popX + popW > mi.rcWork.right - margin) popX = mi.rcWork.right - margin - popW;
+            if (popX < mi.rcWork.left + margin) popX = mi.rcWork.left + margin;
+            if (popY + popH > mi.rcWork.bottom - margin) popY = mi.rcWork.bottom - margin - popH;
+        }
+
+        if (!g_hAudioPopup || !IsWindow(g_hAudioPopup)) {
+            WNDCLASSW wc = {};
+            wc.lpfnWndProc = AudioPopupWndProc;
+            wc.hInstance = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
+            wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+            wc.lpszClassName = L"MgrAudioPopupWnd";
+            RegisterClassW(&wc);
+
+            g_hAudioPopup = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                L"MgrAudioPopupWnd", L"",
+                WS_POPUP | WS_CLIPSIBLINGS,
+                popX, popY, popW, popH,
+                owner, NULL, wc.hInstance, NULL
+            );
+        }
+
+        if (g_hAudioPopup) {
+            int r = (int)std::round(10.0f * scale);
+            HRGN rgn = CreateRoundRectRgn(0, 0, popW + 1, popH + 1, r * 2, r * 2);
+            SetWindowRgn(g_hAudioPopup, rgn, TRUE);
+            SetWindowPos(g_hAudioPopup, HWND_TOPMOST, popX, popY, popW, popH, SWP_SHOWWINDOW);
+            InvalidateRect(g_hAudioPopup, NULL, FALSE);
+            UpdateWindow(g_hAudioPopup);
+            InvalidateToolbar();
+        }
     }
 
     void ToggleFullscreenInternal(HWND hwnd) {
@@ -530,16 +927,6 @@ namespace {
             }
 
             case WM_MOUSEMOVE: {
-                if (g_hoveredBtn != BTN_NONE) {
-                    g_hoveredBtn = BTN_NONE;
-                    if (g_hwnd) {
-                        RECT r;
-                        GetClientRect(g_hwnd, &r);
-                        RECT tbRect = { 0, 0, r.right, GetToolbarHeight(g_hwnd) };
-                        InvalidateRect(g_hwnd, &tbRect, FALSE);
-                        UpdateWindow(g_hwnd);
-                    }
-                }
                 DispatchVideoMouse(hwnd, msg, wp, lp, Protocol::MOUSE_ACTION_MOVE, Protocol::BUTTON_NONE);
                 return 0;
             }
@@ -603,13 +990,19 @@ namespace {
 
         switch (msg) {
             case WM_TIMER: {
-                if (wp == 1) {
+                if (wp == TIMER_FPS_ID) {
                     g_streamFps.store(g_streamFrameCount.exchange(0));
                     g_renderFps.store(g_renderFrameCount.exchange(0));
                     RECT r;
                     GetClientRect(hwnd, &r);
                     RECT tbRect = { 0, 0, r.right, tbHeight };
                     InvalidateRect(hwnd, &tbRect, FALSE);
+                    return 0;
+                }
+                if (wp == TIMER_BTN_FLASH_ID) {
+                    KillTimer(hwnd, TIMER_BTN_FLASH_ID);
+                    g_flashBtn = BTN_NONE;
+                    InvalidateToolbar();
                     return 0;
                 }
                 break;
@@ -625,7 +1018,13 @@ namespace {
                 return 0;
             }
 
+            case WM_MOVE: {
+                HideAudioPopup();
+                return 0;
+            }
+
             case WM_SIZE: {
+                HideAudioPopup();
                 int w = LOWORD(lp);
                 int h = HIWORD(lp);
                 int vH = h - tbHeight;
@@ -642,6 +1041,7 @@ namespace {
             case WM_ERASEBKGND: return 1;
 
             case WM_DPICHANGED: {
+                HideAudioPopup();
                 RECT* const prcNewWindow = (RECT*)lp;
                 SetWindowPos(hwnd, NULL,
                     prcNewWindow->left, prcNewWindow->top,
@@ -666,70 +1066,25 @@ namespace {
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 if (pt.y >= 0 && pt.y < tbHeight) {
-                    RECT r;
-                    GetClientRect(hwnd, &r);
-                    ToolbarButtonId hit = HitTestToolbar(hwnd, pt.x, pt.y, r.right, tbHeight);
-                    if (hit != BTN_NONE) {
-                        SetCursor(LoadCursor(NULL, IDC_HAND));
-                        return TRUE;
-                    } else {
-                        SetCursor(LoadCursor(NULL, IDC_ARROW));
-                        return TRUE;
-                    }
+                    SetCursor(LoadCursor(NULL, IDC_ARROW));
+                    return TRUE;
                 }
                 break;
             }
 
             case WM_MOUSEMOVE: {
-                int mouseX = (short)LOWORD(lp);
                 int mouseY = (short)HIWORD(lp);
-
                 if (mouseY < tbHeight) {
-                    RECT r;
-                    GetClientRect(hwnd, &r);
-                    ToolbarButtonId hit = HitTestToolbar(hwnd, mouseX, mouseY, r.right, tbHeight);
-                    if (hit != g_hoveredBtn) {
-                        g_hoveredBtn = hit;
-                        RECT tbRect = { 0, 0, r.right, tbHeight };
-                        InvalidateRect(hwnd, &tbRect, FALSE);
-                        UpdateWindow(hwnd);
-                    }
-                    if (hit != BTN_NONE) {
-                        SetCursor(LoadCursor(NULL, IDC_HAND));
-                    } else {
-                        SetCursor(LoadCursor(NULL, IDC_ARROW));
-                    }
-                    if (!g_trackingMouseLeave) {
-                        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
-                        TrackMouseEvent(&tme);
-                        g_trackingMouseLeave = true;
-                    }
                     return 0;
                 }
-
-                if (g_hoveredBtn != BTN_NONE) {
-                    g_hoveredBtn = BTN_NONE;
-                    RECT r;
-                    GetClientRect(hwnd, &r);
-                    RECT tbRect = { 0, 0, r.right, tbHeight };
-                    InvalidateRect(hwnd, &tbRect, FALSE);
-                    UpdateWindow(hwnd);
-                }
-
                 DispatchVideoMouse(hwnd, msg, wp, lp, Protocol::MOUSE_ACTION_MOVE, Protocol::BUTTON_NONE);
                 return 0;
             }
 
-            case WM_MOUSELEAVE: {
-                g_trackingMouseLeave = false;
-                if (g_hoveredBtn != BTN_NONE || g_pressedBtn != BTN_NONE) {
-                    g_hoveredBtn = BTN_NONE;
+            case WM_CAPTURECHANGED: {
+                if (g_pressedBtn != BTN_NONE) {
                     g_pressedBtn = BTN_NONE;
-                    RECT r;
-                    GetClientRect(hwnd, &r);
-                    RECT tbRect = { 0, 0, r.right, tbHeight };
-                    InvalidateRect(hwnd, &tbRect, FALSE);
-                    UpdateWindow(hwnd);
+                    InvalidateToolbar();
                 }
                 return 0;
             }
@@ -743,15 +1098,28 @@ namespace {
                     RECT r;
                     GetClientRect(hwnd, &r);
                     ToolbarButtonId hit = HitTestToolbar(hwnd, mouseX, mouseY, r.right, tbHeight);
+                    if (hit == BTN_MUTE) {
+                        uint64_t nowMs = GetTickCount64();
+                        if (IsAudioPopupOpen() || (g_audioPopupHiddenMs > 0 && nowMs - g_audioPopupHiddenMs < 260)) {
+                            g_audioSuppressToggle = true;
+                            HideAudioPopup();
+                        } else {
+                            g_audioSuppressToggle = false;
+                        }
+                        g_audioPopupHiddenMs = 0;
+                    } else {
+                        HideAudioPopup();
+                        g_audioSuppressToggle = false;
+                    }
                     if (hit != BTN_NONE) {
                         g_pressedBtn = hit;
-                        RECT tbRect = { 0, 0, r.right, tbHeight };
-                        InvalidateRect(hwnd, &tbRect, FALSE);
-                        UpdateWindow(hwnd);
+                        SetCapture(hwnd);
+                        InvalidateToolbar();
                     }
                     return 0;
                 }
 
+                HideAudioPopup();
                 DispatchVideoMouse(hwnd, msg, wp, lp, Protocol::MOUSE_ACTION_PRESS, Protocol::BUTTON_LEFT);
                 return 0;
             }
@@ -761,10 +1129,15 @@ namespace {
                 int mouseY = (short)HIWORD(lp);
 
                 if (g_pressedBtn != BTN_NONE) {
+                    if (GetCapture() == hwnd) ReleaseCapture();
                     RECT r;
                     GetClientRect(hwnd, &r);
                     ToolbarButtonId hit = HitTestToolbar(hwnd, mouseX, mouseY, r.right, tbHeight);
-                    if (hit == g_pressedBtn) {
+                    ToolbarButtonId released = g_pressedBtn;
+                    g_pressedBtn = BTN_NONE;
+                    if (hit == released) {
+                        g_flashBtn = hit;
+                        SetTimer(hwnd, TIMER_BTN_FLASH_ID, 140, NULL);
                         switch (hit) {
                             case BTN_MODE:
                                 InputHandler::ToggleControlling();
@@ -785,13 +1158,10 @@ namespace {
                                 }
                                 break;
                             case BTN_MUTE:
-                                AudioPlayer::ToggleMute();
-                                break;
-                            case BTN_VOL_DOWN:
-                                AudioPlayer::DecreaseVolume();
-                                break;
-                            case BTN_VOL_UP:
-                                AudioPlayer::IncreaseVolume();
+                                if (!g_audioSuppressToggle) {
+                                    ShowAudioPopup(hwnd);
+                                }
+                                g_audioSuppressToggle = false;
                                 break;
                             case BTN_TASK_MGR:
                                 TaskManagerWindow::Show(hwnd, g_client);
@@ -805,11 +1175,10 @@ namespace {
                             default:
                                 break;
                         }
+                    } else {
+                        g_audioSuppressToggle = false;
                     }
-                    g_pressedBtn = BTN_NONE;
-                    RECT tbRect = { 0, 0, r.right, tbHeight };
-                    InvalidateRect(hwnd, &tbRect, FALSE);
-                    UpdateWindow(hwnd);
+                    InvalidateToolbar();
                     return 0;
                 }
 
@@ -891,29 +1260,23 @@ namespace {
                             InputHandler::ReleaseModifiers();
                         }
                         AudioPlayer::ToggleMute();
-                        RECT r; GetClientRect(hwnd, &r);
-                        RECT toolbarRect = {0, 0, r.right, tbHeight};
-                        InvalidateRect(hwnd, &toolbarRect, FALSE);
-                        UpdateWindow(hwnd);
+                        InvalidateToolbar();
+                        RefreshAudioPopup();
                     }
                     return 0;
                 }
 
                 if (wp == VK_UP && (GetKeyState(VK_CONTROL) < 0)) {
                     AudioPlayer::IncreaseVolume();
-                    RECT r; GetClientRect(hwnd, &r);
-                    RECT toolbarRect = {0, 0, r.right, tbHeight};
-                    InvalidateRect(hwnd, &toolbarRect, FALSE);
-                    UpdateWindow(hwnd);
+                    InvalidateToolbar();
+                    RefreshAudioPopup();
                     return 0;
                 }
 
                 if (wp == VK_DOWN && (GetKeyState(VK_CONTROL) < 0)) {
                     AudioPlayer::DecreaseVolume();
-                    RECT r; GetClientRect(hwnd, &r);
-                    RECT toolbarRect = {0, 0, r.right, tbHeight};
-                    InvalidateRect(hwnd, &toolbarRect, FALSE);
-                    UpdateWindow(hwnd);
+                    InvalidateToolbar();
+                    RefreshAudioPopup();
                     return 0;
                 }
 
@@ -964,8 +1327,10 @@ namespace {
             }
 
             case WM_DESTROY: {
+                DestroyAudioPopup();
                 ClipboardManager::Cleanup(hwnd);
-                KillTimer(hwnd, 1);
+                KillTimer(hwnd, TIMER_FPS_ID);
+                KillTimer(hwnd, TIMER_BTN_FLASH_ID);
                 PostQuitMessage(0);
                 return 0;
             }
@@ -1190,9 +1555,11 @@ namespace RemoteWindow {
 
     void Cleanup() {
         g_paintPending.store(false, std::memory_order_relaxed);
+        DestroyAudioPopup();
         if (g_hwnd) {
             ClipboardManager::Cleanup(g_hwnd);
-            KillTimer(g_hwnd, 1);
+            KillTimer(g_hwnd, TIMER_FPS_ID);
+            KillTimer(g_hwnd, TIMER_BTN_FLASH_ID);
             g_hwnd = NULL;
         }
         g_hVideoWnd = NULL;

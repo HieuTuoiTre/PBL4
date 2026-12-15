@@ -31,6 +31,7 @@ namespace UiIcons {
         ICON_FILE_DOC,
         ICON_TASK_MGR,
         ICON_VOLUME_ON,
+        ICON_VOLUME_LOW,
         ICON_VOLUME_MUTE,
         ICON_CPU,
         ICON_RAM,
