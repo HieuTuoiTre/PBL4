@@ -747,7 +747,7 @@ namespace {
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_UPLOAD_DIR, GetModuleHandle(NULL), NULL);
 
-                g_hBtnCancel = CreateWindowExW(0, L"BUTTON", L"Hủy",
+                g_hBtnCancel = CreateWindowExW(0, L"BUTTON", L"Hủy tải",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_CANCEL, GetModuleHandle(NULL), NULL);
 
@@ -956,7 +956,7 @@ namespace {
             case WM_GETMINMAXINFO: {
                 MINMAXINFO* pMMI = (MINMAXINFO*)lp;
                 float s = GetDpiScale(hwnd);
-                pMMI->ptMinTrackSize.x = (LONG)std::round(880.0f * s);
+                pMMI->ptMinTrackSize.x = (LONG)std::round(892.0f * s);
                 pMMI->ptMinTrackSize.y = (LONG)std::round(560.0f * s);
                 return 0;
             }
@@ -976,7 +976,7 @@ namespace {
                 int btnDlW = (int)std::round(100.0f * scale);
                 int btnUpFileW = (int)std::round(126.0f * scale);
                 int btnUpDirW = (int)std::round(152.0f * scale);
-                int btnCancelW = (int)std::round(84.0f * scale);
+                int btnCancelW = (int)std::round(96.0f * scale);
 
                 int curX = pad;
                 MoveWindow(g_hBtnRoot, curX, navY, btnRootW, btnH, TRUE);
@@ -1423,7 +1423,7 @@ namespace FileExplorerWindow {
                 scale = (float)GetDeviceCaps(screenDc, LOGPIXELSY) / 96.0f;
                 ReleaseDC(NULL, screenDc);
             }
-            int winW = (int)std::round(900.0f * scale);
+            int winW = (int)std::round(916.0f * scale);
             int winH = (int)std::round(640.0f * scale);
 
             int scrW = GetSystemMetrics(SM_CXSCREEN);
