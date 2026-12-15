@@ -53,12 +53,14 @@ namespace {
     HWND g_hBtnUploadFile = NULL;
     HWND g_hBtnUploadDir = NULL;
     HWND g_hBtnCancel = NULL;
-    HWND g_hProgressBar = NULL;
     HWND g_hStatusLabel = NULL;
     HWND g_hHeader = NULL;
     WNDPROC g_oldHeaderProc = NULL;
     HWND g_hHoveredBtn = NULL;
     RECT g_listBoxRc = {};
+    RECT g_progressRc = {};
+    bool g_showProgress = false;
+    int g_progressPct = 0;
     int g_navSepX = 0;
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
@@ -318,6 +320,22 @@ namespace {
         if (g_hHeader && IsWindow(g_hHeader)) {
             InvalidateRect(g_hHeader, NULL, FALSE);
             UpdateWindow(g_hHeader);
+        }
+    }
+
+    void SetProgressState(HWND hwnd, bool show, int percent) {
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        bool visibilityChanged = (show != g_showProgress);
+        g_showProgress = show;
+        g_progressPct = percent;
+        if (!hwnd || !IsWindow(hwnd)) return;
+        if (visibilityChanged) {
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+        } else if (g_showProgress && g_progressRc.right > g_progressRc.left) {
+            InvalidateRect(hwnd, &g_progressRc, FALSE);
         }
     }
 
@@ -755,11 +773,9 @@ namespace {
                 lvc.cx = (int)(120 * scale); lvc.pszText = (LPWSTR)L"Phân loại"; SendMessageW(g_hFileList, LVM_INSERTCOLUMNW, 1, (LPARAM)&lvc);
                 lvc.cx = (int)(130 * scale); lvc.fmt = LVCFMT_RIGHT; lvc.pszText = (LPWSTR)L"Kích thước"; SendMessageW(g_hFileList, LVM_INSERTCOLUMNW, 2, (LPARAM)&lvc);
 
-                g_hProgressBar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                    WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                    0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_PROGRESS, GetModuleHandle(NULL), NULL);
-                SendMessageW(g_hProgressBar, PBM_SETRANGE32, 0, 100);
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
+                g_showProgress = false;
+                g_progressPct = 0;
+                g_progressRc = {};
 
                 g_hStatusLabel = CreateWindowExW(0, L"STATIC", L"Sẵn sàng  •  Hỗ trợ tải tệp & cây thư mục hoàn chỉnh với kiểm tra toàn vẹn CRC32",
                     WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
@@ -798,6 +814,28 @@ namespace {
                 if (g_listBoxRc.right > g_listBoxRc.left && g_listBoxRc.bottom > g_listBoxRc.top) {
                     static HBRUSH hListBorderBrush = CreateSolidBrush(RGB(203, 213, 225));
                     FrameRect(hdc, &g_listBoxRc, hListBorderBrush);
+                }
+
+                if (g_showProgress && g_progressRc.right > g_progressRc.left && g_progressRc.bottom > g_progressRc.top) {
+                    Gdiplus::Graphics gProg(hdc);
+                    gProg.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    float px = (float)g_progressRc.left;
+                    float py = (float)g_progressRc.top;
+                    float pw = (float)(g_progressRc.right - g_progressRc.left);
+                    float ph = (float)(g_progressRc.bottom - g_progressRc.top);
+                    Gdiplus::GraphicsPath trackPath;
+                    AddRoundRectPath(trackPath, Gdiplus::RectF(px, py, pw, ph), ph / 2.0f);
+                    Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 226, 232, 240));
+                    gProg.FillPath(&trackBrush, &trackPath);
+                    if (g_progressPct > 0) {
+                        float fw = pw * (float)g_progressPct / 100.0f;
+                        if (fw < ph) fw = ph;
+                        if (fw > pw) fw = pw;
+                        Gdiplus::GraphicsPath fillPath;
+                        AddRoundRectPath(fillPath, Gdiplus::RectF(px, py, fw, ph), ph / 2.0f);
+                        Gdiplus::SolidBrush fillBrush(Gdiplus::Color(255, 37, 99, 235));
+                        gProg.FillPath(&fillBrush, &fillPath);
+                    }
                 }
 
                 EndPaint(hwnd, &ps);
@@ -959,15 +997,23 @@ namespace {
                 MoveWindow(g_hBtnUploadDir, curX, navY, btnUpDirW, btnH, TRUE);
                 MoveWindow(g_hBtnCancel, w - pad - btnCancelW, navY, btnCancelW, btnH, TRUE);
 
-                int progressH = (int)std::round(8.0f * scale);
                 int statusH = (int)std::round(24.0f * scale);
-                int bottomY = h - pad - statusH - progressH - (int)std::round(4.0f * scale);
+                int statusY = h - pad - statusH;
+                MoveWindow(g_hStatusLabel, pad, statusY, w - pad * 2, statusH, TRUE);
 
-                MoveWindow(g_hProgressBar, pad, bottomY, w - pad * 2, progressH, TRUE);
-                MoveWindow(g_hStatusLabel, pad, bottomY + progressH + (int)std::round(4.0f * scale), w - pad * 2, statusH, TRUE);
+                int listBottom = statusY - gap;
+                if (g_showProgress) {
+                    int progressH = (int)std::round(6.0f * scale);
+                    int progressGap = (int)std::round(6.0f * scale);
+                    int progressY = statusY - progressGap - progressH;
+                    g_progressRc = { pad, progressY, w - pad, progressY + progressH };
+                    listBottom = progressY - gap;
+                } else {
+                    g_progressRc = {};
+                }
 
                 int listY = navY + btnH + (int)std::round(10.0f * scale);
-                int listH = bottomY - listY - gap;
+                int listH = listBottom - listY;
                 if (listH < 60) listH = 60;
                 int listW = w - pad * 2;
                 if (listW < 100) listW = 100;
@@ -1077,9 +1123,7 @@ namespace {
                 uint64_t totalBytes = g_batchTotalBytes;
                 LeaveCriticalSection(&g_fileCs);
 
-                ShowWindow(g_hProgressBar, SW_SHOW);
-                SendMessageW(g_hProgressBar, PBM_SETRANGE32, 0, 100);
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
+                SetProgressState(hwnd, true, 0);
 
                 std::wstring statusStr = L"● Bắt đầu truyền batch: " + Utils::Utf8ToWide(rootName) +
                                          L" (" + std::to_wstring(totalFiles) + L" tệp, " + FormatBytes(totalBytes) + L")";
@@ -1093,9 +1137,7 @@ namespace {
                 uint64_t total = g_totalFileSize;
                 LeaveCriticalSection(&g_fileCs);
 
-                ShowWindow(g_hProgressBar, SW_SHOW);
-                SendMessageW(g_hProgressBar, PBM_SETRANGE32, 0, 100);
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
+                SetProgressState(hwnd, true, 0);
 
                 std::wstring statusStr = L"● Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (0 / " + FormatBytes(total) + L" - 0%)";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
@@ -1112,7 +1154,7 @@ namespace {
 
                 int percent = total > 0 ? (int)((dl * 100) / total) : 0;
                 if (percent > 100) percent = 100;
-                SendMessageW(g_hProgressBar, PBM_SETPOS, percent, 0);
+                SetProgressState(hwnd, true, percent);
 
                 uint64_t elapsed = GetTickCount64() - startMs;
                 double speed = (elapsed > 0) ? ((double)dl / (double)elapsed * 1000.0) : 0.0;
@@ -1131,7 +1173,7 @@ namespace {
                 uint64_t total = g_totalFileSize;
                 LeaveCriticalSection(&g_fileCs);
 
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 100, 0);
+                SetProgressState(hwnd, false, 0);
 
                 std::wstring statusStr;
                 if (crcOk) {
@@ -1148,7 +1190,7 @@ namespace {
                 std::string rootName = g_batchRootName;
                 LeaveCriticalSection(&g_fileCs);
 
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 100, 0);
+                SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✓ Đã hoàn tất toàn bộ cây thư mục/batch: " + Utils::Utf8ToWide(rootName) +
                                          L" • Tất cả các tệp đều đã được kiểm tra toàn vẹn CRC32 thành công";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
@@ -1156,7 +1198,7 @@ namespace {
             }
 
             case WM_FILE_CANCEL_MSG: {
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
+                SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✖ Thao tác truyền tải đã được hủy an toàn. Tệp tạm thời (.part) đã bị dọn dẹp sạch sẽ.";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
                 return 0;
@@ -1167,7 +1209,7 @@ namespace {
                 std::string errMsg = g_lastErrorMessage;
                 LeaveCriticalSection(&g_fileCs);
 
-                SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
+                SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✖ Lỗi truyền tải: " + Utils::Utf8ToWide(errMsg);
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
                 return 0;
@@ -1333,7 +1375,9 @@ namespace {
                 g_hBtnCancel = NULL;
                 g_hHeader = NULL;
                 g_oldHeaderProc = NULL;
-                g_hProgressBar = NULL;
+                g_showProgress = false;
+                g_progressPct = 0;
+                g_progressRc = {};
                 g_hStatusLabel = NULL;
                 if (g_uploadThread.joinable()) {
                     g_uploadThread.join();
