@@ -43,6 +43,8 @@ namespace UiIcons {
         ICON_UPLOAD_WHITE,
         ICON_UPLOAD_DIR_WHITE,
         ICON_SEND_WHITE,
+        ICON_CHECK_OK,
+        ICON_ALERT_ERROR,
         ICON_COUNT
     };
 

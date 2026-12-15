@@ -138,7 +138,9 @@ namespace {
         g_statusText = text;
         g_statusColorType = colorType;
         if (g_hConnectWnd) {
-            RECT rc = { SC(430.0f), SC(54.0f), SC(762.0f), SC(84.0f) };
+            RECT cr = {};
+            GetClientRect(g_hConnectWnd, &cr);
+            RECT rc = { SC(410.0f), SC(54.0f), cr.right - SC(20.0f), SC(84.0f) };
             InvalidateRect(g_hConnectWnd, &rc, TRUE);
         }
     }
@@ -734,8 +736,45 @@ namespace {
 
                     Gdiplus::SolidBrush statBrush(statColor);
                     Gdiplus::Font fontStat(&ff, SCF(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                    Gdiplus::RectF statRect(SCF(436.0f), SCF(58.0f), SCF(320.0f), SCF(20.0f));
-                    g.DrawString(g_statusText.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
+                    Gdiplus::RectF statRect(SCF(416.0f), SCF(58.0f), (float)clientW - SCF(440.0f), SCF(20.0f));
+                    std::wstring statDisplay = g_statusText;
+                    bool hasStatIcon = false;
+                    UiIcons::IconId statIcon = UiIcons::ICON_CHECK_OK;
+                    if (statDisplay.rfind(L"✓ ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_CHECK_OK;
+                    } else if (statDisplay.rfind(L"! ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_ALERT_ERROR;
+                    } else if (statDisplay.rfind(L"● ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_REFRESH_BLUE;
+                    }
+                    if (hasStatIcon) {
+                        Gdiplus::StringFormat sfStat(Gdiplus::StringFormat::GenericTypographic());
+                        sfStat.SetAlignment(Gdiplus::StringAlignmentNear);
+                        sfStat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        sfStat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+                        Gdiplus::RectF bounds;
+                        g.MeasureString(statDisplay.c_str(), -1, &fontStat, Gdiplus::PointF(0.0f, 0.0f), &sfStat, &bounds);
+                        float iconSz = SCF(14.0f);
+                        float iconGap = SCF(5.0f);
+                        float textX = statRect.GetRight() - bounds.Width;
+                        float iconX = textX - iconGap - iconSz;
+                        float iconY = statRect.Y + (statRect.Height - iconSz) / 2.0f;
+                        if (iconX >= statRect.X) {
+                            UiIcons::Draw(g, statIcon, iconX, iconY, iconSz, iconSz);
+                            Gdiplus::RectF textRect(textX, statRect.Y, bounds.Width + SCF(2.0f), statRect.Height);
+                            g.DrawString(statDisplay.c_str(), -1, &fontStat, textRect, &sfStat, &statBrush);
+                        } else {
+                            g.DrawString(statDisplay.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
+                        }
+                    } else {
+                        g.DrawString(statDisplay.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
+                    }
 
                     Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
                     Gdiplus::Pen cardBorder(Gdiplus::Color(255, 226, 232, 240), 1.0f);
