@@ -1,4 +1,5 @@
 #include "FileExplorerWindow.h"
+#include "UiIcons.h"
 
 #include "../../Shared/Utils.h"
 #include "../../Shared/CRC32.h"
@@ -58,6 +59,7 @@ namespace {
     HWND g_hHeader = NULL;
     WNDPROC g_oldHeaderProc = NULL;
     HWND g_hHoveredBtn = NULL;
+    RECT g_addrBoxRc = {};
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
 
@@ -179,6 +181,7 @@ namespace {
     }
 
     LRESULT CALLBACK HeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        if (uMsg == WM_NCPAINT) return 0;
         if (uMsg == WM_ERASEBKGND) return 1;
 
         if (uMsg == WM_PAINT) {
@@ -190,50 +193,64 @@ namespace {
             int width = rc.right - rc.left;
             int height = rc.bottom - rc.top;
 
-            Gdiplus::Graphics g(hdc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+            HDC memDC = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = CreateCompatibleBitmap(hdc, width, height);
+            HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
 
-            Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
-            g.FillRectangle(&whiteBrush, 0, 0, width, height);
+            {
+                float scale = GetDpiScale(g_hFileWnd ? g_hFileWnd : hWnd);
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-            Gdiplus::Pen borderPen(Gdiplus::Color(255, 229, 231, 235), 1.0f);
-            g.DrawLine(&borderPen, 0, height - 1, width, height - 1);
+                Gdiplus::SolidBrush headerBg(Gdiplus::Color(255, 248, 250, 252));
+                g.FillRectangle(&headerBg, 0, 0, width, height);
 
-            int itemCount = Header_GetItemCount(hWnd);
-            Gdiplus::FontFamily fontFamily(L"Segoe UI");
-            Gdiplus::Font fontHeader(&fontFamily, 9.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-            Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 30, 41, 59));
+                Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                g.DrawLine(&borderPen, 0, 0, width, 0);
+                g.DrawLine(&borderPen, 0, height - 1, width, height - 1);
 
-            for (int i = 0; i < itemCount; i++) {
-                RECT itemRc;
-                Header_GetItemRect(hWnd, i, &itemRc);
+                int itemCount = Header_GetItemCount(hWnd);
+                Gdiplus::FontFamily fontFamily(L"Segoe UI");
+                Gdiplus::Font fontHeader(&fontFamily, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
 
-                wchar_t textBuf[128] = {0};
-                HDITEMW hdi = {};
-                hdi.mask = HDI_TEXT | HDI_FORMAT;
-                hdi.pszText = textBuf;
-                hdi.cchTextMax = 127;
-                Header_GetItem(hWnd, i, &hdi);
+                for (int i = 0; i < itemCount; i++) {
+                    RECT itemRc;
+                    Header_GetItemRect(hWnd, i, &itemRc);
 
-                Gdiplus::RectF textRect((float)itemRc.left + 10.0f, (float)itemRc.top, (float)(itemRc.right - itemRc.left - 20), (float)(itemRc.bottom - itemRc.top));
-                Gdiplus::StringFormat sf;
-                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                if (hdi.fmt & HDF_RIGHT) {
-                    sf.SetAlignment(Gdiplus::StringAlignmentFar);
-                } else if (hdi.fmt & HDF_CENTER) {
-                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                } else {
-                    sf.SetAlignment(Gdiplus::StringAlignmentNear);
-                }
+                    wchar_t textBuf[128] = {0};
+                    HDITEMW hdi = {};
+                    hdi.mask = HDI_TEXT | HDI_FORMAT;
+                    hdi.pszText = textBuf;
+                    hdi.cchTextMax = 127;
+                    Header_GetItem(hWnd, i, &hdi);
 
-                g.DrawString(textBuf, -1, &fontHeader, textRect, &sf, &textBrush);
+                    Gdiplus::RectF textRect((float)itemRc.left + 10.0f * scale, (float)itemRc.top, (float)(itemRc.right - itemRc.left) - 20.0f * scale, (float)(itemRc.bottom - itemRc.top));
+                    Gdiplus::StringFormat sf;
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    if (hdi.fmt & HDF_RIGHT) {
+                        sf.SetAlignment(Gdiplus::StringAlignmentFar);
+                    } else if (hdi.fmt & HDF_CENTER) {
+                        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    } else {
+                        sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                    }
 
-                if (i < itemCount - 1) {
-                    Gdiplus::Pen sepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
-                    g.DrawLine(&sepPen, (float)itemRc.right, (float)itemRc.top + 4.0f, (float)itemRc.right, (float)itemRc.bottom - 4.0f);
+                    g.DrawString(textBuf, -1, &fontHeader, textRect, &sf, &textBrush);
+
+                    if (i < itemCount - 1) {
+                        Gdiplus::Pen sepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + 5.0f * scale, (float)itemRc.right - 1.0f, (float)itemRc.bottom - 5.0f * scale);
+                    }
                 }
             }
+
+            BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBmp);
+            DeleteObject(memBmp);
+            DeleteDC(memDC);
 
             EndPaint(hWnd, &ps);
             return 0;
@@ -643,11 +660,11 @@ namespace {
             case WM_CREATE: {
                 g_hFileWnd = hwnd;
 
-                g_hBtnRoot = CreateWindowExW(0, L"BUTTON", L"⊞ Ổ đĩa",
+                g_hBtnRoot = CreateWindowExW(0, L"BUTTON", L"Ổ đĩa",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_ROOT, GetModuleHandle(NULL), NULL);
 
-                g_hBtnUp = CreateWindowExW(0, L"BUTTON", L"↑ Lên cấp",
+                g_hBtnUp = CreateWindowExW(0, L"BUTTON", L"Lên cấp",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_UP, GetModuleHandle(NULL), NULL);
 
@@ -655,23 +672,23 @@ namespace {
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_REFRESH, GetModuleHandle(NULL), NULL);
 
-                g_hAddressEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Danh sách ổ đĩa",
+                g_hAddressEdit = CreateWindowExW(0, L"EDIT", L"Danh sách ổ đĩa",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_ADDR, GetModuleHandle(NULL), NULL);
 
-                g_hBtnDownload = CreateWindowExW(0, L"BUTTON", L"⬇ Tải về",
+                g_hBtnDownload = CreateWindowExW(0, L"BUTTON", L"Tải về",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_DOWNLOAD, GetModuleHandle(NULL), NULL);
 
-                g_hBtnUploadFile = CreateWindowExW(0, L"BUTTON", L"⬆ Tải lên Tệp",
+                g_hBtnUploadFile = CreateWindowExW(0, L"BUTTON", L"Tải lên Tệp",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_UPLOAD_FILE, GetModuleHandle(NULL), NULL);
 
-                g_hBtnUploadDir = CreateWindowExW(0, L"BUTTON", L"📁 Tải lên Thư mục",
+                g_hBtnUploadDir = CreateWindowExW(0, L"BUTTON", L"Tải lên Thư mục",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_UPLOAD_DIR, GetModuleHandle(NULL), NULL);
 
-                g_hBtnCancel = CreateWindowExW(0, L"BUTTON", L"✖ Hủy",
+                g_hBtnCancel = CreateWindowExW(0, L"BUTTON", L"Hủy",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_CANCEL, GetModuleHandle(NULL), NULL);
 
@@ -682,11 +699,12 @@ namespace {
                 SendMessageW(g_hFileList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
                     LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
 
-                g_hImageList = ImageList_Create(1, (int)std::round(30.0f * scale), ILC_COLOR32, 1, 1);
+                g_hImageList = ImageList_Create(1, (int)std::round(32.0f * scale), ILC_COLOR32, 1, 1);
                 ListView_SetImageList(g_hFileList, g_hImageList, LVSIL_SMALL);
 
                 g_hHeader = ListView_GetHeader(g_hFileList);
                 if (g_hHeader) {
+                    SetWindowLongPtrW(g_hHeader, GWL_STYLE, (GetWindowLongPtrW(g_hHeader, GWL_STYLE) & ~HDS_BUTTONS) | HDS_FLAT);
                     g_oldHeaderProc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC, (LONG_PTR)HeaderSubclassProc);
                 }
 
@@ -702,11 +720,11 @@ namespace {
                 SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
 
                 g_hStatusLabel = CreateWindowExW(0, L"STATIC", L"Sẵn sàng  •  Hỗ trợ tải tệp & cây thư mục hoàn chỉnh với kiểm tra toàn vẹn CRC32",
-                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_PATHELLIPSIS,
+                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_STATUS, GetModuleHandle(NULL), NULL);
 
-                g_hFontNormal = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
-                g_hFontBtn = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
+                g_hFontNormal = CreateFontW((int)(-12.5f * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                g_hFontBtn = CreateFontW((int)(-12.0f * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
                 SendMessageW(g_hAddressEdit, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hFileList, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hStatusLabel, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
@@ -715,11 +733,52 @@ namespace {
                 return 0;
             }
 
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RECT r;
+                GetClientRect(hwnd, &r);
+                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
+                FillRect(hdc, &r, g_hBgBrush);
+
+                if (g_addrBoxRc.right > g_addrBoxRc.left && g_addrBoxRc.bottom > g_addrBoxRc.top) {
+                    Gdiplus::Graphics g(hdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::RectF arf((float)g_addrBoxRc.left + 0.5f, (float)g_addrBoxRc.top + 0.5f,
+                                       (float)(g_addrBoxRc.right - g_addrBoxRc.left) - 1.5f,
+                                       (float)(g_addrBoxRc.bottom - g_addrBoxRc.top) - 1.5f);
+                    Gdiplus::GraphicsPath ap;
+                    AddRoundRectPath(ap, arf, 7.0f * scale);
+                    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
+                    Gdiplus::Pen borderPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
+                    g.FillPath(&whiteBrush, &ap);
+                    g.DrawPath(&borderPen, &ap);
+
+                    float iconSz = 16.0f * scale;
+                    float iconX = arf.X + 10.0f * scale;
+                    float iconY = arf.Y + (arf.Height - iconSz) / 2.0f;
+                    UiIcons::Draw(g, g_curPath.empty() ? UiIcons::ICON_DISK : UiIcons::ICON_FOLDER, iconX, iconY, iconSz, iconSz);
+                }
+
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+
             case WM_CTLCOLORSTATIC: {
                 HDC hdcStatic = (HDC)wp;
+                HWND hStatic = (HWND)lp;
+                if (hStatic == g_hAddressEdit) {
+                    SetTextColor(hdcStatic, RGB(30, 41, 59));
+                    SetBkColor(hdcStatic, RGB(255, 255, 255));
+                    static HBRUSH hAddrWhite = CreateSolidBrush(RGB(255, 255, 255));
+                    return (LRESULT)hAddrWhite;
+                }
                 SetTextColor(hdcStatic, RGB(100, 116, 139));
                 SetBkMode(hdcStatic, TRANSPARENT);
-                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(243, 244, 246));
+                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
                 return (LRESULT)g_hBgBrush;
             }
 
@@ -731,63 +790,98 @@ namespace {
                 return (LRESULT)hWhiteBrush;
             }
 
+            case WM_SETCURSOR: {
+                HWND hCursorWnd = (HWND)wp;
+                if (hCursorWnd == g_hBtnRoot || hCursorWnd == g_hBtnUp || hCursorWnd == g_hBtnRefresh ||
+                    hCursorWnd == g_hBtnDownload || hCursorWnd == g_hBtnUploadFile ||
+                    hCursorWnd == g_hBtnUploadDir || hCursorWnd == g_hBtnCancel) {
+                    if (g_hHoveredBtn != hCursorWnd) {
+                        if (g_hHoveredBtn) InvalidateRect(g_hHoveredBtn, NULL, FALSE);
+                        g_hHoveredBtn = hCursorWnd;
+                        InvalidateRect(g_hHoveredBtn, NULL, FALSE);
+                    }
+                    TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
+                    TrackMouseEvent(&tme);
+                    SetCursor(LoadCursorW(NULL, IDC_HAND));
+                    return TRUE;
+                } else if (g_hHoveredBtn) {
+                    HWND old = g_hHoveredBtn;
+                    g_hHoveredBtn = NULL;
+                    InvalidateRect(old, NULL, FALSE);
+                }
+                break;
+            }
+
+            case WM_MOUSELEAVE: {
+                if (g_hHoveredBtn) {
+                    HWND old = g_hHoveredBtn;
+                    g_hHoveredBtn = NULL;
+                    InvalidateRect(old, NULL, FALSE);
+                }
+                return 0;
+            }
+
             case WM_DRAWITEM: {
                 LPDRAWITEMSTRUCT pDIS = (LPDRAWITEMSTRUCT)lp;
                 if (!pDIS) break;
 
                 bool isHover = (pDIS->hwndItem == g_hHoveredBtn);
-                bool isPressed = (pDIS->itemState & ODS_SELECTED);
+                bool isPressed = (pDIS->itemState & ODS_SELECTED) != 0;
                 Gdiplus::Graphics g(pDIS->hDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::RectF btnRect((float)pDIS->rcItem.left, (float)pDIS->rcItem.top, (float)(pDIS->rcItem.right - pDIS->rcItem.left), (float)(pDIS->rcItem.bottom - pDIS->rcItem.top));
+                Gdiplus::RectF outer((float)pDIS->rcItem.left, (float)pDIS->rcItem.top, (float)(pDIS->rcItem.right - pDIS->rcItem.left), (float)(pDIS->rcItem.bottom - pDIS->rcItem.top));
+                Gdiplus::SolidBrush clearBrush(Gdiplus::Color(255, 241, 245, 249));
+                g.FillRectangle(&clearBrush, outer);
+
+                Gdiplus::RectF btnRect(outer.X + 0.5f, outer.Y + 0.5f, outer.Width - 1.5f, outer.Height - 1.5f);
                 Gdiplus::GraphicsPath path;
-                AddRoundRectPath(path, btnRect, 6.0f * scale);
+                AddRoundRectPath(path, btnRect, 7.0f * scale);
 
                 wchar_t text[64] = {0};
                 GetWindowTextW(pDIS->hwndItem, text, 63);
 
                 Gdiplus::FontFamily ff(L"Segoe UI");
                 Gdiplus::Font font(&ff, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                Gdiplus::StringFormat sf;
-                sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
                 if (pDIS->CtlID == IDC_FILE_DOWNLOAD) {
                     Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 29, 78, 216) : (isHover ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 59, 130, 246));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 255, 255, 255));
-                    g.DrawString(text, -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_DOWNLOAD_WHITE, text, font, btnRect, textBrush, 15.0f * scale, 6.0f * scale);
                 } else if (pDIS->CtlID == IDC_FILE_UPLOAD_FILE) {
                     Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 4, 120, 87) : (isHover ? Gdiplus::Color(255, 5, 150, 105) : Gdiplus::Color(255, 16, 185, 129));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 255, 255, 255));
-                    g.DrawString(text, -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_UPLOAD_WHITE, text, font, btnRect, textBrush, 15.0f * scale, 6.0f * scale);
                 } else if (pDIS->CtlID == IDC_FILE_UPLOAD_DIR) {
                     Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 67, 56, 202) : (isHover ? Gdiplus::Color(255, 79, 70, 229) : Gdiplus::Color(255, 99, 102, 241));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 255, 255, 255));
-                    g.DrawString(text, -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_UPLOAD_DIR_WHITE, text, font, btnRect, textBrush, 15.0f * scale, 6.0f * scale);
                 } else if (pDIS->CtlID == IDC_FILE_CANCEL) {
                     Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 185, 28, 28) : (isHover ? Gdiplus::Color(255, 220, 38, 38) : Gdiplus::Color(255, 239, 68, 68));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 255, 255, 255));
-                    g.DrawString(text, -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_CLOSE_WHITE, text, font, btnRect, textBrush, 14.0f * scale, 6.0f * scale);
                 } else {
-                    Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 226, 232, 240) : (isHover ? Gdiplus::Color(255, 241, 245, 249) : Gdiplus::Color(255, 255, 255, 255));
+                    Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 226, 232, 240) : (isHover ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 255, 255, 255));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
 
-                    Gdiplus::Pen borderPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
+                    Gdiplus::Pen borderPen(isHover ? Gdiplus::Color(255, 148, 163, 184) : Gdiplus::Color(255, 203, 213, 225), 1.0f);
                     g.DrawPath(&borderPen, &path);
 
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
-                    g.DrawString(text, -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::IconId navIcon = UiIcons::ICON_REFRESH_BLUE;
+                    if (pDIS->CtlID == IDC_FILE_ROOT) navIcon = UiIcons::ICON_DISK;
+                    else if (pDIS->CtlID == IDC_FILE_UP) navIcon = UiIcons::ICON_ARROW_UP;
+                    UiIcons::DrawButtonContent(g, navIcon, text, font, btnRect, textBrush, 15.0f * scale, 6.0f * scale);
                 }
                 return TRUE;
             }
@@ -803,15 +897,14 @@ namespace {
             case WM_SIZE: {
                 int w = LOWORD(lp);
                 int h = HIWORD(lp);
-                int pad = (int)std::round(14.0f * scale);
+                int pad = (int)std::round(16.0f * scale);
                 int gap = (int)std::round(8.0f * scale);
-                int btnH = (int)std::round(30.0f * scale);
+                int btnH = (int)std::round(32.0f * scale);
 
-                // Row 1: Navigation and Address Bar
                 int navY = pad;
-                int btnRootW = (int)std::round(75.0f * scale);
-                int btnUpW = (int)std::round(80.0f * scale);
-                int btnRefW = (int)std::round(85.0f * scale);
+                int btnRootW = (int)std::round(86.0f * scale);
+                int btnUpW = (int)std::round(98.0f * scale);
+                int btnRefW = (int)std::round(104.0f * scale);
 
                 MoveWindow(g_hBtnRoot, pad, navY, btnRootW, btnH, TRUE);
                 MoveWindow(g_hBtnUp, pad + btnRootW + gap, navY, btnUpW, btnH, TRUE);
@@ -820,14 +913,17 @@ namespace {
                 int addrLeft = pad + btnRootW + gap + btnUpW + gap + btnRefW + gap;
                 int addrW = w - pad - addrLeft;
                 if (addrW < 100) addrW = 100;
-                MoveWindow(g_hAddressEdit, addrLeft, navY, addrW, btnH, TRUE);
+                g_addrBoxRc = { addrLeft, navY, addrLeft + addrW, navY + btnH };
+                int editH = (int)std::round(19.0f * scale);
+                int editY = navY + (btnH - editH) / 2;
+                int editInset = (int)std::round(32.0f * scale);
+                MoveWindow(g_hAddressEdit, addrLeft + editInset, editY, (addrW > editInset + 10) ? (addrW - editInset - (int)std::round(10.0f * scale)) : 60, editH, TRUE);
 
-                // Row 2: Action Toolbar (Download, Upload File, Upload Folder, Cancel)
                 int actY = navY + btnH + gap;
-                int btnDlW = (int)std::round(105.0f * scale);
-                int btnUpFileW = (int)std::round(125.0f * scale);
-                int btnUpDirW = (int)std::round(150.0f * scale);
-                int btnCancelW = (int)std::round(85.0f * scale);
+                int btnDlW = (int)std::round(104.0f * scale);
+                int btnUpFileW = (int)std::round(132.0f * scale);
+                int btnUpDirW = (int)std::round(158.0f * scale);
+                int btnCancelW = (int)std::round(88.0f * scale);
 
                 int curX = pad;
                 MoveWindow(g_hBtnDownload, curX, actY, btnDlW, btnH, TRUE);
@@ -835,24 +931,21 @@ namespace {
                 MoveWindow(g_hBtnUploadFile, curX, actY, btnUpFileW, btnH, TRUE);
                 curX += btnUpFileW + gap;
                 MoveWindow(g_hBtnUploadDir, curX, actY, btnUpDirW, btnH, TRUE);
-                curX += btnUpDirW + gap;
-                MoveWindow(g_hBtnCancel, curX, actY, btnCancelW, btnH, TRUE);
+                MoveWindow(g_hBtnCancel, w - pad - btnCancelW, actY, btnCancelW, btnH, TRUE);
 
-                // Bottom: Progress bar & Status label
                 int progressH = (int)std::round(8.0f * scale);
                 int statusH = (int)std::round(24.0f * scale);
-                int bottomY = h - pad - statusH - progressH;
+                int bottomY = h - pad - statusH - progressH - (int)std::round(4.0f * scale);
 
                 MoveWindow(g_hProgressBar, pad, bottomY, w - pad * 2, progressH, TRUE);
-                MoveWindow(g_hStatusLabel, pad, bottomY + progressH + 4, w - pad * 2, statusH, TRUE);
+                MoveWindow(g_hStatusLabel, pad, bottomY + progressH + (int)std::round(4.0f * scale), w - pad * 2, statusH, TRUE);
 
-                // ListView viewport
-                int listY = actY + btnH + gap;
+                int listY = actY + btnH + (int)std::round(10.0f * scale);
                 int listH = bottomY - listY - gap;
                 if (listH < 60) listH = 60;
                 MoveWindow(g_hFileList, pad, listY, w - pad * 2, listH, TRUE);
 
-                int colTypeW = (int)std::round(120.0f * scale);
+                int colTypeW = (int)std::round(124.0f * scale);
                 int colSizeW = (int)std::round(130.0f * scale);
                 int scrollW = GetSystemMetrics(SM_CXVSCROLL) + 4;
                 int colNameW = (w - pad * 2) - colTypeW - colSizeW - scrollW;
@@ -862,6 +955,7 @@ namespace {
                 ListView_SetColumnWidth(g_hFileList, 1, colTypeW);
                 ListView_SetColumnWidth(g_hFileList, 2, colSizeW);
 
+                InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
 
@@ -882,6 +976,7 @@ namespace {
                     }
                 }
                 if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, L"Danh sách ổ đĩa");
+                InvalidateRect(hwnd, &g_addrBoxRc, FALSE);
                 SetWindowTextW(hwnd, L"LanRemote - Trình duyệt tệp (Danh sách ổ đĩa)");
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, L"✓ Đã tải danh sách ổ đĩa máy từ xa  •  Nhấp đúp để mở ổ đĩa");
                 return 0;
@@ -938,6 +1033,7 @@ namespace {
                 }
 
                 if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, Utils::Utf8ToWide(g_curPath).c_str());
+                InvalidateRect(hwnd, &g_addrBoxRc, FALSE);
                 SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
 
                 if (g_hStatusLabel) {
@@ -958,7 +1054,7 @@ namespace {
                 SendMessageW(g_hProgressBar, PBM_SETRANGE32, 0, 100);
                 SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
 
-                std::wstring statusStr = L"⏳ Bắt đầu truyền batch: " + Utils::Utf8ToWide(rootName) +
+                std::wstring statusStr = L"● Bắt đầu truyền batch: " + Utils::Utf8ToWide(rootName) +
                                          L" (" + std::to_wstring(totalFiles) + L" tệp, " + FormatBytes(totalBytes) + L")";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
                 return 0;
@@ -974,7 +1070,7 @@ namespace {
                 SendMessageW(g_hProgressBar, PBM_SETRANGE32, 0, 100);
                 SendMessageW(g_hProgressBar, PBM_SETPOS, 0, 0);
 
-                std::wstring statusStr = L"⏳ Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (0 / " + FormatBytes(total) + L" - 0%)";
+                std::wstring statusStr = L"● Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (0 / " + FormatBytes(total) + L" - 0%)";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
                 return 0;
             }
@@ -994,7 +1090,7 @@ namespace {
                 uint64_t elapsed = GetTickCount64() - startMs;
                 double speed = (elapsed > 0) ? ((double)dl / (double)elapsed * 1000.0) : 0.0;
 
-                std::wstring statusStr = L"⏳ Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (" + FormatBytes(dl) +
+                std::wstring statusStr = L"● Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (" + FormatBytes(dl) +
                                          L" / " + FormatBytes(total) + L" - " + std::to_wstring(percent) + L"%) • " +
                                          FormatSpeed(speed) + L" • Đang tính CRC32...";
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
@@ -1116,14 +1212,64 @@ namespace {
                         if (pLVCD->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                             int itemIdx = (int)pLVCD->nmcd.dwItemSpec;
                             bool isSel = (ListView_GetItemState(g_hFileList, itemIdx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-                            if (isSel) {
-                                pLVCD->clrText = RGB(29, 78, 216);
-                                pLVCD->clrTextBk = RGB(239, 246, 255);
+                            RECT rcItem = {};
+                            ListView_GetItemRect(g_hFileList, itemIdx, &rcItem, LVIR_BOUNDS);
+                            Gdiplus::Graphics g(pLVCD->nmcd.hdc);
+                            Gdiplus::Color bg = isSel ? Gdiplus::Color(255, 239, 246, 255)
+                                                      : ((itemIdx % 2 == 1) ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 255, 255, 255));
+                            Gdiplus::SolidBrush bgBrush(bg);
+                            g.FillRectangle(&bgBrush, (INT)rcItem.left, (INT)rcItem.top, (INT)(rcItem.right - rcItem.left), (INT)(rcItem.bottom - rcItem.top));
+                            return CDRF_NOTIFYSUBITEMDRAW;
+                        }
+                        if (pLVCD->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                            int itemIdx = (int)pLVCD->nmcd.dwItemSpec;
+                            int subItem = pLVCD->iSubItem;
+                            bool isSel = (ListView_GetItemState(g_hFileList, itemIdx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+
+                            RECT subRect = {};
+                            ListView_GetSubItemRect(g_hFileList, itemIdx, subItem, LVIR_BOUNDS, &subRect);
+
+                            wchar_t cellBuf[260] = {0};
+                            ListView_GetItemText(g_hFileList, itemIdx, subItem, cellBuf, 259);
+
+                            Gdiplus::Graphics g(pLVCD->nmcd.hdc);
+                            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+                            Gdiplus::FontFamily ff(L"Segoe UI");
+                            Gdiplus::Font font(&ff, 12.5f * scale, (subItem == 0 && isSel) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                            Gdiplus::SolidBrush textBrush(isSel ? Gdiplus::Color(255, 29, 78, 216)
+                                                                : (subItem == 0 ? Gdiplus::Color(255, 15, 23, 42) : Gdiplus::Color(255, 71, 85, 105)));
+
+                            Gdiplus::StringFormat sf;
+                            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                            sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+                            if (subItem == 0) {
+                                wchar_t typeBuf[64] = {0};
+                                ListView_GetItemText(g_hFileList, itemIdx, 1, typeBuf, 63);
+                                UiIcons::IconId rowIcon = UiIcons::ICON_FILE_DOC;
+                                if (wcscmp(typeBuf, L"[Ổ ĐĨA]") == 0) rowIcon = UiIcons::ICON_DISK;
+                                else if (wcscmp(typeBuf, L"[QUAY LẠI]") == 0) rowIcon = UiIcons::ICON_ARROW_UP;
+                                else if (wcscmp(typeBuf, L"[THƯ MỤC]") == 0) rowIcon = UiIcons::ICON_FOLDER;
+
+                                float rowH = (float)(subRect.bottom - subRect.top);
+                                float iconSz = 16.0f * scale;
+                                float iconY = (float)subRect.top + (rowH - iconSz) / 2.0f;
+                                UiIcons::Draw(g, rowIcon, (float)subRect.left + 10.0f * scale, iconY, iconSz, iconSz);
+
+                                sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                                Gdiplus::RectF textRect((float)subRect.left + 34.0f * scale, (float)subRect.top,
+                                                        (float)(subRect.right - subRect.left) - 40.0f * scale, rowH);
+                                g.DrawString(cellBuf, -1, &font, textRect, &sf, &textBrush);
                             } else {
-                                pLVCD->clrText = RGB(30, 41, 59);
-                                pLVCD->clrTextBk = (itemIdx % 2 == 1) ? RGB(248, 250, 252) : RGB(255, 255, 255);
+                                sf.SetAlignment(subItem == 2 ? Gdiplus::StringAlignmentFar : Gdiplus::StringAlignmentNear);
+                                Gdiplus::RectF textRect((float)subRect.left + 10.0f * scale, (float)subRect.top,
+                                                        (float)(subRect.right - subRect.left) - 20.0f * scale, (float)(subRect.bottom - subRect.top));
+                                g.DrawString(cellBuf, -1, &font, textRect, &sf, &textBrush);
                             }
-                            return CDRF_DODEFAULT;
+                            return CDRF_SKIPDEFAULT;
                         }
                     }
                 }
@@ -1195,7 +1341,7 @@ namespace FileExplorerWindow {
             WNDCLASSW wc = {};
             wc.lpfnWndProc = FileWndProc;
             wc.lpszClassName = L"FileExpClass";
-            if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(243, 244, 246));
+            if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
             wc.hbrBackground = g_hBgBrush;
             wc.hCursor = LoadCursor(NULL, IDC_ARROW);
             RegisterClassW(&wc);

@@ -1,4 +1,5 @@
 #include "TaskManagerWindow.h"
+#include "UiIcons.h"
 #include "../../Shared/Utils.h"
 #include <commctrl.h>
 #include <gdiplus.h>
@@ -30,6 +31,8 @@ namespace {
     WNDPROC g_oldListProc = NULL;
     WNDPROC g_oldSearchProc = NULL;
     HWND g_hHoveredBtn = NULL;
+    bool g_searchHasFocus = false;
+    RECT g_searchBoxRc = {};
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
 
@@ -102,8 +105,14 @@ namespace {
         if (uMsg == WM_MOUSEWHEEL) {
             ScrollTaskList(GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
+        } else if (uMsg == WM_SETFOCUS) {
+            g_searchHasFocus = true;
+            InvalidateRect(GetParent(hWnd), &g_searchBoxRc, FALSE);
+        } else if (uMsg == WM_KILLFOCUS) {
+            g_searchHasFocus = false;
+            InvalidateRect(GetParent(hWnd), &g_searchBoxRc, FALSE);
         }
-        return CallWindowProcW(g_oldSearchProc, hWnd, uMsg, wParam, lParam);
+        return UiIcons::HandleEditPlaceholder(hWnd, uMsg, wParam, lParam, g_oldSearchProc, g_hFontNormal, L"Tìm kiếm tiến trình theo Tên hoặc PID...");
     }
 
     LRESULT CALLBACK TaskListSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -115,6 +124,9 @@ namespace {
     }
 
     LRESULT CALLBACK HeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        if (uMsg == WM_NCPAINT) {
+            return 0;
+        }
         if (uMsg == WM_ERASEBKGND) {
             return 1;
         }
@@ -133,19 +145,21 @@ namespace {
             HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
 
             {
+                float scale = GetDpiScale(g_hTaskWnd ? g_hTaskWnd : hWnd);
                 Gdiplus::Graphics g(memDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
-                g.FillRectangle(&whiteBrush, 0, 0, width, height);
+                Gdiplus::SolidBrush headerBg(Gdiplus::Color(255, 248, 250, 252));
+                g.FillRectangle(&headerBg, 0, 0, width, height);
 
                 Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                g.DrawLine(&borderPen, 0, 0, width, 0);
                 g.DrawLine(&borderPen, 0, height - 1, width, height - 1);
 
                 int itemCount = Header_GetItemCount(hWnd);
                 Gdiplus::FontFamily fontFamily(L"Segoe UI");
-                Gdiplus::Font fontHeader(&fontFamily, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::Font fontHeader(&fontFamily, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                 Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
 
                 for (int i = 0; i < itemCount; i++) {
@@ -159,9 +173,10 @@ namespace {
                     hdi.cchTextMax = 127;
                     Header_GetItem(hWnd, i, &hdi);
 
-                    Gdiplus::RectF textRect((float)itemRc.left + 10.0f, (float)itemRc.top, (float)(itemRc.right - itemRc.left - 20), (float)(itemRc.bottom - itemRc.top));
+                    Gdiplus::RectF textRect((float)itemRc.left + 10.0f * scale, (float)itemRc.top, (float)(itemRc.right - itemRc.left) - 20.0f * scale, (float)(itemRc.bottom - itemRc.top));
                     Gdiplus::StringFormat sf;
                     sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
                     if (hdi.fmt & HDF_RIGHT) {
                         sf.SetAlignment(Gdiplus::StringAlignmentFar);
                     } else if (hdi.fmt & HDF_CENTER) {
@@ -174,7 +189,7 @@ namespace {
 
                     if (i < itemCount - 1) {
                         Gdiplus::Pen sepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
-                        g.DrawLine(&sepPen, (float)itemRc.right, (float)itemRc.top + 4.0f, (float)itemRc.right, (float)itemRc.bottom - 4.0f);
+                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + 5.0f * scale, (float)itemRc.right - 1.0f, (float)itemRc.bottom - 5.0f * scale);
                     }
                 }
             }
@@ -460,7 +475,7 @@ namespace {
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 243, 244, 246));
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 241, 245, 249));
             g.FillRectangle(&bgBrush, 0, 0, width, headerH);
 
             EnterCriticalSection(&g_dataCs);
@@ -470,8 +485,8 @@ namespace {
 
             float padX = 16.0f * scale;
             float cardGap = 12.0f * scale;
-            float cardY = 12.0f * scale;
-            float cardH = (float)headerH - 24.0f * scale;
+            float cardY = 14.0f * scale;
+            float cardH = (float)headerH - 22.0f * scale;
             float totalGaps = cardGap * 3.0f + padX * 2.0f;
             float cardW = (width - totalGaps) / 4.0f;
             if (cardW < 100.0f) cardW = 100.0f;
@@ -486,6 +501,7 @@ namespace {
                 std::wstring value;
                 int percent;
                 Gdiplus::Color accentColor;
+                UiIcons::IconId icon;
             };
 
             Gdiplus::Color green(255, 16, 185, 129);
@@ -500,19 +516,19 @@ namespace {
             };
 
             StatCard cards[4] = {
-                { L"CPU USAGE", std::to_wstring(sys.cpuUsage) + L"%", sys.cpuUsage, GetUsageColor(sys.cpuUsage) },
-                { L"RAM MEMORY", std::to_wstring(sys.ramUsage) + L"%", sys.ramUsage, GetUsageColor(sys.ramUsage) },
-                { L"DISK ACTIVE", std::to_wstring(sys.diskUsage) + L"%", sys.diskUsage, GetUsageColor(sys.diskUsage) },
-                { L"PROCESSES", std::to_wstring(procCount), -1, blue }
+                { L"CPU USAGE", std::to_wstring(sys.cpuUsage) + L"%", sys.cpuUsage, GetUsageColor(sys.cpuUsage), UiIcons::ICON_CPU },
+                { L"RAM MEMORY", std::to_wstring(sys.ramUsage) + L"%", sys.ramUsage, GetUsageColor(sys.ramUsage), UiIcons::ICON_RAM },
+                { L"DISK ACTIVE", std::to_wstring(sys.diskUsage) + L"%", sys.diskUsage, GetUsageColor(sys.diskUsage), UiIcons::ICON_DISK },
+                { L"PROCESSES", std::to_wstring(procCount), -1, blue, UiIcons::ICON_TASK_MGR }
             };
 
             Gdiplus::GraphicsPath path;
-            float radius = 8.0f * scale;
+            float radius = 9.0f * scale;
 
             Gdiplus::StringFormat sf;
             sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
             sf.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
 
             for (int i = 0; i < 4; i++) {
                 float cx = padX + i * (cardW + cardGap);
@@ -524,22 +540,25 @@ namespace {
                 Gdiplus::Pen cardBorder(Gdiplus::Color(255, 226, 232, 240), 1.0f);
                 g.DrawPath(&cardBorder, &path);
 
-                Gdiplus::RectF titleRect(cx + 14.0f * scale, cardY + 12.0f * scale, cardW - 28.0f * scale, 16.0f * scale);
+                float iconSz = 22.0f * scale;
+                UiIcons::Draw(g, cards[i].icon, cx + cardW - iconSz - 12.0f * scale, cardY + 11.0f * scale, iconSz, iconSz);
+
+                Gdiplus::RectF titleRect(cx + 14.0f * scale, cardY + 13.0f * scale, cardW - iconSz - 32.0f * scale, 18.0f * scale);
                 Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 100, 116, 139));
                 g.DrawString(cards[i].title.c_str(), -1, &fontTitle, titleRect, &sf, &titleBrush);
 
-                Gdiplus::RectF valRect(cx + 14.0f * scale, cardY + 30.0f * scale, cardW - 28.0f * scale, 28.0f * scale);
+                Gdiplus::RectF valRect(cx + 14.0f * scale, cardY + 34.0f * scale, cardW - 28.0f * scale, 32.0f * scale);
                 Gdiplus::SolidBrush valBrush(cards[i].accentColor);
                 g.DrawString(cards[i].value.c_str(), -1, &fontVal, valRect, &sf, &valBrush);
 
                 if (cards[i].percent >= 0) {
-                    float barH = 4.0f * scale;
+                    float barH = 5.0f * scale;
                     float barY = cardY + cardH - barH - 12.0f * scale;
                     float barW = cardW - 28.0f * scale;
 
                     Gdiplus::RectF barBgRect(cx + 14.0f * scale, barY, barW, barH);
                     Gdiplus::GraphicsPath barBgPath;
-                    AddRoundRectPath(barBgPath, barBgRect, 2.0f * scale);
+                    AddRoundRectPath(barBgPath, barBgRect, 2.5f * scale);
                     Gdiplus::SolidBrush barBg(Gdiplus::Color(255, 241, 245, 249));
                     g.FillPath(&barBg, &barBgPath);
 
@@ -548,18 +567,18 @@ namespace {
                     if (fillW > 0.0f) {
                         Gdiplus::RectF barFillRect(cx + 14.0f * scale, barY, fillW, barH);
                         Gdiplus::GraphicsPath barFillPath;
-                        AddRoundRectPath(barFillPath, barFillRect, 2.0f * scale);
+                        AddRoundRectPath(barFillPath, barFillRect, 2.5f * scale);
                         Gdiplus::SolidBrush barFill(cards[i].accentColor);
                         g.FillPath(&barFill, &barFillPath);
                     }
                 } else {
-                    float dotSize = 6.0f * scale;
+                    float dotSize = 7.0f * scale;
                     float dotX = cx + 14.0f * scale;
-                    float dotY = cardY + cardH - dotSize - 12.0f * scale;
+                    float dotY = cardY + cardH - dotSize - 11.0f * scale;
                     Gdiplus::SolidBrush dotBrush(blue);
                     g.FillEllipse(&dotBrush, dotX, dotY, dotSize, dotSize);
 
-                    Gdiplus::RectF subRect(dotX + dotSize + 6.0f * scale, dotY - 2.0f * scale, cardW - 40.0f * scale, 14.0f * scale);
+                    Gdiplus::RectF subRect(dotX + dotSize + 6.0f * scale, dotY - 3.0f * scale, cardW - 42.0f * scale, 16.0f * scale);
                     Gdiplus::SolidBrush subBrush(Gdiplus::Color(255, 100, 116, 139));
                     g.DrawString(L"Đang hoạt động", -1, &fontSub, subRect, &sf, &subBrush);
                 }
@@ -574,23 +593,23 @@ namespace {
 
     LRESULT CALLBACK TaskWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         float scale = GetDpiScale(hwnd);
-        int headerH = (int)std::round(105.0f * scale);
+        int headerH = (int)std::round(118.0f * scale);
 
         switch (msg) {
             case WM_CREATE: {
                 g_hTaskWnd = hwnd;
 
-                g_hSearchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                g_hSearchEdit = CreateWindowExW(0, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_TASK_SEARCH, GetModuleHandle(NULL), NULL);
-                SendMessageW(g_hSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"🔍 Tìm kiếm tiến trình theo Tên hoặc PID...");
+                SendMessageW(g_hSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Tìm kiếm tiến trình theo Tên hoặc PID...");
                 g_oldSearchProc = (WNDPROC)SetWindowLongPtrW(g_hSearchEdit, GWLP_WNDPROC, (LONG_PTR)SearchEditSubclassProc);
 
                 g_hBtnRefresh = CreateWindowExW(0, L"BUTTON", L"Làm mới",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_TASK_REFRESH, GetModuleHandle(NULL), NULL);
 
-                g_hBtnKill = CreateWindowExW(0, L"BUTTON", L"✕ Kết thúc tác vụ",
+                g_hBtnKill = CreateWindowExW(0, L"BUTTON", L"Kết thúc tác vụ",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_TASK_KILL, GetModuleHandle(NULL), NULL);
 
@@ -603,11 +622,12 @@ namespace {
 
                 g_oldListProc = (WNDPROC)SetWindowLongPtrW(g_hTaskList, GWLP_WNDPROC, (LONG_PTR)TaskListSubclassProc);
 
-                g_hImageList = ImageList_Create(1, (int)std::round(30.0f * scale), ILC_COLOR32, 1, 1);
+                g_hImageList = ImageList_Create(1, (int)std::round(32.0f * scale), ILC_COLOR32, 1, 1);
                 ListView_SetImageList(g_hTaskList, g_hImageList, LVSIL_SMALL);
 
                 g_hHeader = ListView_GetHeader(g_hTaskList);
                 if (g_hHeader) {
+                    SetWindowLongPtrW(g_hHeader, GWL_STYLE, (GetWindowLongPtrW(g_hHeader, GWL_STYLE) & ~HDS_BUTTONS) | HDS_FLAT);
                     g_oldHeaderProc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC, (LONG_PTR)HeaderSubclassProc);
                 }
 
@@ -618,11 +638,11 @@ namespace {
                 lvc.cx = (int)(120 * scale); lvc.fmt = LVCFMT_RIGHT; lvc.pszText = (LPWSTR)L"Ổ đĩa (Disk)"; SendMessageW(g_hTaskList, LVM_INSERTCOLUMNW, 3, (LPARAM)&lvc);
 
                 g_hStatusLabel = CreateWindowExW(0, L"STATIC", L"Đang kết nối nhận thông tin tiến trình...",
-                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_PATHELLIPSIS,
+                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
                     0, 0, 0, 0, hwnd, NULL, GetModuleHandle(NULL), NULL);
 
-                g_hFontNormal = CreateFontW((int)(-13 * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
-                g_hFontBtn = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
+                g_hFontNormal = CreateFontW((int)(-13 * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                g_hFontBtn = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
                 SendMessageW(g_hSearchEdit, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hTaskList, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hStatusLabel, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
@@ -649,16 +669,53 @@ namespace {
                 HDC hdcStatic = (HDC)wp;
                 SetTextColor(hdcStatic, RGB(100, 116, 139));
                 SetBkMode(hdcStatic, TRANSPARENT);
-                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(243, 244, 246));
+                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
                 return (LRESULT)g_hBgBrush;
             }
 
             case WM_CTLCOLOREDIT: {
                 HDC hdcEdit = (HDC)wp;
-                SetTextColor(hdcEdit, RGB(30, 41, 59));
+                SetTextColor(hdcEdit, RGB(15, 23, 42));
                 SetBkColor(hdcEdit, RGB(255, 255, 255));
                 static HBRUSH hWhiteBrush = CreateSolidBrush(RGB(255, 255, 255));
                 return (LRESULT)hWhiteBrush;
+            }
+
+            case WM_SETCURSOR: {
+                HWND hCursorWnd = (HWND)wp;
+                if (hCursorWnd == g_hBtnRefresh || hCursorWnd == g_hBtnKill) {
+                    if (g_hHoveredBtn != hCursorWnd) {
+                        if (g_hHoveredBtn) InvalidateRect(g_hHoveredBtn, NULL, FALSE);
+                        g_hHoveredBtn = hCursorWnd;
+                        InvalidateRect(g_hHoveredBtn, NULL, FALSE);
+                    }
+                    TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
+                    TrackMouseEvent(&tme);
+                    SetCursor(LoadCursorW(NULL, IDC_HAND));
+                    return TRUE;
+                } else if (g_hHoveredBtn) {
+                    HWND old = g_hHoveredBtn;
+                    g_hHoveredBtn = NULL;
+                    InvalidateRect(old, NULL, FALSE);
+                }
+                break;
+            }
+
+            case WM_MOUSELEAVE: {
+                if (g_hHoveredBtn) {
+                    HWND old = g_hHoveredBtn;
+                    g_hHoveredBtn = NULL;
+                    InvalidateRect(old, NULL, FALSE);
+                }
+                return 0;
+            }
+
+            case WM_LBUTTONDOWN: {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                if (PtInRect(&g_searchBoxRc, pt) && g_hSearchEdit) {
+                    SetFocus(g_hSearchEdit);
+                }
+                break;
             }
 
             case WM_DRAWITEM: {
@@ -666,64 +723,39 @@ namespace {
                 if (!pDIS) break;
 
                 bool isHover = (pDIS->hwndItem == g_hHoveredBtn);
-                bool isPressed = (pDIS->itemState & ODS_SELECTED);
+                bool isPressed = (pDIS->itemState & ODS_SELECTED) != 0;
                 Gdiplus::Graphics g(pDIS->hDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::RectF btnRect((float)pDIS->rcItem.left, (float)pDIS->rcItem.top, (float)(pDIS->rcItem.right - pDIS->rcItem.left), (float)(pDIS->rcItem.bottom - pDIS->rcItem.top));
+                Gdiplus::RectF outer((float)pDIS->rcItem.left, (float)pDIS->rcItem.top, (float)(pDIS->rcItem.right - pDIS->rcItem.left), (float)(pDIS->rcItem.bottom - pDIS->rcItem.top));
+                Gdiplus::SolidBrush clearBrush(Gdiplus::Color(255, 241, 245, 249));
+                g.FillRectangle(&clearBrush, outer);
+
+                Gdiplus::RectF btnRect(outer.X + 0.5f, outer.Y + 0.5f, outer.Width - 1.5f, outer.Height - 1.5f);
                 Gdiplus::GraphicsPath path;
-                AddRoundRectPath(path, btnRect, 6.0f * scale);
+                AddRoundRectPath(path, btnRect, 7.0f * scale);
+
+                Gdiplus::FontFamily ff(L"Segoe UI");
+                Gdiplus::Font font(&ff, 12.5f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
                 if (pDIS->CtlID == IDC_TASK_KILL) {
                     Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 185, 28, 28) : (isHover ? Gdiplus::Color(255, 220, 38, 38) : Gdiplus::Color(255, 239, 68, 68));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
 
-                    Gdiplus::FontFamily ff(L"Segoe UI");
-                    Gdiplus::Font font(&ff, 12.5f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 255, 255, 255));
-                    Gdiplus::StringFormat sf;
-                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    g.DrawString(L"✕ Kết thúc tác vụ", -1, &font, btnRect, &sf, &textBrush);
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_CLOSE_WHITE, L"Kết thúc tác vụ", font, btnRect, textBrush, 14.0f * scale, 6.0f * scale);
                 } else if (pDIS->CtlID == IDC_TASK_REFRESH) {
-                    Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 226, 232, 240) : (isHover ? Gdiplus::Color(255, 241, 245, 249) : Gdiplus::Color(255, 255, 255, 255));
+                    Gdiplus::Color fill = isPressed ? Gdiplus::Color(255, 226, 232, 240) : (isHover ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 255, 255, 255));
                     Gdiplus::SolidBrush fillBrush(fill);
                     g.FillPath(&fillBrush, &path);
 
-                    Gdiplus::Pen borderPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
+                    Gdiplus::Pen borderPen(isHover ? Gdiplus::Color(255, 148, 163, 184) : Gdiplus::Color(255, 203, 213, 225), 1.0f);
                     g.DrawPath(&borderPen, &path);
 
-                    Gdiplus::Color iconColor = Gdiplus::Color(255, 51, 65, 85);
-                    float icX = btnRect.X + 20.0f * scale;
-                    float icY = btnRect.Y + btnRect.Height / 2.0f;
-                    float r = 5.0f * scale;
-
-                    Gdiplus::Pen arcPen(iconColor, 1.5f * scale);
-                    arcPen.SetStartCap(Gdiplus::LineCapRound);
-                    arcPen.SetEndCap(Gdiplus::LineCapRound);
-
-                    g.DrawArc(&arcPen, icX - r, icY - r, r * 2.0f, r * 2.0f, 215.0f, 170.0f);
-                    float ax1 = icX + r * 0.82f;
-                    float ay1 = icY - r * 0.57f;
-                    g.DrawLine(&arcPen, ax1, ay1, ax1 - 3.0f * scale, ay1 - 2.5f * scale);
-                    g.DrawLine(&arcPen, ax1, ay1, ax1 - 3.0f * scale, ay1 + 2.5f * scale);
-
-                    g.DrawArc(&arcPen, icX - r, icY - r, r * 2.0f, r * 2.0f, 35.0f, 170.0f);
-                    float ax2 = icX - r * 0.82f;
-                    float ay2 = icY + r * 0.57f;
-                    g.DrawLine(&arcPen, ax2, ay2, ax2 + 3.0f * scale, ay2 + 2.5f * scale);
-                    g.DrawLine(&arcPen, ax2, ay2, ax2 + 3.0f * scale, ay2 - 2.5f * scale);
-
-                    Gdiplus::FontFamily ff(L"Segoe UI");
-                    Gdiplus::Font font(&ff, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                    Gdiplus::SolidBrush textBrush(iconColor);
-                    Gdiplus::StringFormat sf;
-                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    Gdiplus::RectF textRect(btnRect.X + 24.0f * scale, btnRect.Y, btnRect.Width - 24.0f * scale, btnRect.Height);
-                    g.DrawString(L"Làm mới", -1, &font, textRect, &sf, &textBrush);
+                    Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
+                    UiIcons::DrawButtonContent(g, UiIcons::ICON_REFRESH_BLUE, L"Làm mới", font, btnRect, textBrush, 16.0f * scale, 6.0f * scale);
                 }
                 return TRUE;
             }
@@ -731,7 +763,7 @@ namespace {
             case WM_GETMINMAXINFO: {
                 MINMAXINFO* pMMI = (MINMAXINFO*)lp;
                 pMMI->ptMinTrackSize.x = (LONG)std::round(760.0f * scale);
-                pMMI->ptMinTrackSize.y = (LONG)std::round(520.0f * scale);
+                pMMI->ptMinTrackSize.y = (LONG)std::round(540.0f * scale);
                 return 0;
             }
 
@@ -744,8 +776,28 @@ namespace {
                 PaintHeaderCards(hwnd, hdc, r.right, headerH);
 
                 RECT bottomBg = { 0, headerH, r.right, r.bottom };
-                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(243, 244, 246));
+                if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
                 FillRect(hdc, &bottomBg, g_hBgBrush);
+
+                if (g_searchBoxRc.right > g_searchBoxRc.left && g_searchBoxRc.bottom > g_searchBoxRc.top) {
+                    Gdiplus::Graphics g(hdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::RectF srf((float)g_searchBoxRc.left + 0.5f, (float)g_searchBoxRc.top + 0.5f,
+                                       (float)(g_searchBoxRc.right - g_searchBoxRc.left) - 1.5f,
+                                       (float)(g_searchBoxRc.bottom - g_searchBoxRc.top) - 1.5f);
+                    Gdiplus::GraphicsPath sp;
+                    AddRoundRectPath(sp, srf, 7.0f * scale);
+                    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
+                    Gdiplus::Pen borderPen(g_searchHasFocus ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 203, 213, 225),
+                                           g_searchHasFocus ? 1.6f : 1.0f);
+                    g.FillPath(&whiteBrush, &sp);
+                    g.DrawPath(&borderPen, &sp);
+
+                    float iconSz = 16.0f * scale;
+                    float iconX = srf.X + 10.0f * scale;
+                    float iconY = srf.Y + (srf.Height - iconSz) / 2.0f;
+                    UiIcons::Draw(g, UiIcons::ICON_SEARCH, iconX, iconY, iconSz, iconSz);
+                }
 
                 EndPaint(hwnd, &ps);
                 return 0;
@@ -761,33 +813,40 @@ namespace {
             case WM_SIZE: {
                 int w = LOWORD(lp);
                 int h = HIWORD(lp);
-                int actionH = (int)std::round(44.0f * scale);
+                int actionH = (int)std::round(48.0f * scale);
                 int statusH = (int)std::round(24.0f * scale);
                 int pad = (int)std::round(16.0f * scale);
                 int gap = (int)std::round(10.0f * scale);
-                int btnH = (int)std::round(32.0f * scale);
+                int btnH = (int)std::round(34.0f * scale);
 
                 int actionY = headerH + (actionH - btnH) / 2;
-                int btnRefW = (int)std::round(105.0f * scale);
-                int btnKillW = (int)std::round(150.0f * scale);
+                int btnRefW = (int)std::round(112.0f * scale);
+                int btnKillW = (int)std::round(156.0f * scale);
 
                 int killX = w - pad - btnKillW;
                 int refX = killX - gap - btnRefW;
                 int searchW = refX - gap - pad;
                 if (searchW < (int)(160 * scale)) searchW = (int)(160 * scale);
 
-                MoveWindow(g_hSearchEdit, pad, actionY, searchW, btnH, TRUE);
+                g_searchBoxRc = { pad, actionY, pad + searchW, actionY + btnH };
+                int editH = (int)std::round(20.0f * scale);
+                int editY = actionY + (btnH - editH) / 2;
+                int editLeft = pad + (int)std::round(34.0f * scale);
+                int editW = searchW - (int)std::round(44.0f * scale);
+                if (editW < 80) editW = 80;
+
+                MoveWindow(g_hSearchEdit, editLeft, editY, editW, editH, TRUE);
                 MoveWindow(g_hBtnRefresh, refX, actionY, btnRefW, btnH, TRUE);
                 MoveWindow(g_hBtnKill, killX, actionY, btnKillW, btnH, TRUE);
 
-                int listY = headerH + actionH;
-                int listH = h - listY - statusH - pad;
+                int listY = headerH + actionH + (int)std::round(4.0f * scale);
+                int listH = h - listY - statusH - (int)std::round(14.0f * scale);
                 if (listH < 60) listH = 60;
                 MoveWindow(g_hTaskList, pad, listY, w - pad * 2, listH, TRUE);
 
-                int colPidW = (int)std::round(85.0f * scale);
-                int colRamW = (int)std::round(115.0f * scale);
-                int colDiskW = (int)std::round(115.0f * scale);
+                int colPidW = (int)std::round(88.0f * scale);
+                int colRamW = (int)std::round(118.0f * scale);
+                int colDiskW = (int)std::round(118.0f * scale);
                 int scrollW = GetSystemMetrics(SM_CXVSCROLL) + 4;
                 int colNameW = (w - pad * 2) - colPidW - colRamW - colDiskW - scrollW;
                 if (colNameW < (int)(200.0f * scale)) colNameW = (int)(200.0f * scale);
@@ -797,11 +856,10 @@ namespace {
                 ListView_SetColumnWidth(g_hTaskList, 2, colRamW);
                 ListView_SetColumnWidth(g_hTaskList, 3, colDiskW);
 
-                int statusY = listY + listH + 4;
+                int statusY = listY + listH + (int)std::round(5.0f * scale);
                 MoveWindow(g_hStatusLabel, pad, statusY, w - pad * 2, statusH, TRUE);
 
-                RECT headerRect = { 0, 0, w, headerH };
-                InvalidateRect(hwnd, &headerRect, FALSE);
+                InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
 
@@ -955,7 +1013,7 @@ namespace TaskManagerWindow {
             WNDCLASSW wc = {};
             wc.lpfnWndProc = TaskWndProc;
             wc.lpszClassName = L"TaskClassW";
-            if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(243, 244, 246));
+            if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
             wc.hbrBackground = g_hBgBrush;
             wc.hCursor = LoadCursor(NULL, IDC_ARROW);
             RegisterClassW(&wc);

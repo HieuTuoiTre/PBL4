@@ -1,4 +1,5 @@
 #include "RemoteWindow.h"
+#include "UiIcons.h"
 #include "InputHandler.h"
 #include "TaskManagerWindow.h"
 #include "FileExplorerWindow.h"
@@ -116,67 +117,59 @@ namespace {
     std::vector<ToolbarButton> BuildToolbarButtons(HWND hwnd, int clientWidth, int tbHeight) {
         std::vector<ToolbarButton> buttons;
         float scale = GetDpiScale(hwnd);
-        float gap = 5.0f * scale;
+        float gap = 6.0f * scale;
         float btnHeight = 30.0f * scale;
         float btnY = (float)(tbHeight - btnHeight) / 2.0f;
-        float curX = 10.0f * scale;
+        float curX = 12.0f * scale;
 
-        // 1. Chế độ điều khiển / Chỉ xem
         bool isCtrl = InputHandler::IsControlling();
         std::wstring modeText = isCtrl ? L"Đang điều khiển" : L"Chỉ xem";
         std::wstring modeHint = L"Ctrl+Alt";
-        float btnModeW = (float)std::round((isCtrl ? 134.0f : 96.0f) * scale);
+        float btnModeW = (float)std::round((isCtrl ? 148.0f : 102.0f) * scale);
         buttons.push_back({ BTN_MODE, Gdiplus::RectF(curX, btnY, btnModeW, btnHeight), modeText, modeHint, true });
         curX += btnModeW + gap;
 
-        // 2. Chuyển đổi toàn màn hình (Fullscreen Toggle)
         std::wstring fsText = g_isFullscreen ? L"Thu nhỏ" : L"Toàn màn hình";
-        float btnFsW = (float)std::round((g_isFullscreen ? 88.0f : 124.0f) * scale);
+        float btnFsW = (float)std::round((g_isFullscreen ? 102.0f : 136.0f) * scale);
         buttons.push_back({ BTN_FULLSCREEN, Gdiplus::RectF(curX, btnY, btnFsW, btnHeight), fsText, L"F11 / Esc", g_isFullscreen });
         curX += btnFsW + gap;
 
-        // 3. Phím tắt đặc biệt: Ctrl + Alt + Del
-        float btnCadW = (float)std::round(98.0f * scale);
+        float btnCadW = (float)std::round(118.0f * scale);
         buttons.push_back({ BTN_CTRL_ALT_DEL, Gdiplus::RectF(curX, btnY, btnCadW, btnHeight), L"Ctrl+Alt+Del", L"", false });
         curX += btnCadW + gap;
 
-        // 4. Phím tắt đặc biệt: Phím Windows (Win Key)
-        float btnWinW = (float)std::round(76.0f * scale);
+        float btnWinW = (float)std::round(102.0f * scale);
         buttons.push_back({ BTN_WIN_KEY, Gdiplus::RectF(curX, btnY, btnWinW, btnHeight), L"Phím Win", L"", false });
         curX += btnWinW + gap;
 
-        // 5. Trò chuyện (Chat Window)
         int unread = ChatWindow::GetUnreadCount();
         std::wstring chatText = (unread > 0) ? (L"Trò chuyện (" + std::to_wstring(unread) + L")") : L"Trò chuyện";
         std::wstring chatHint = L"Ctrl+T";
-        float btnChatW = (float)std::round((unread > 0 ? 122.0f : 96.0f) * scale);
+        float btnChatW = (float)std::round((unread > 0 ? 132.0f : 110.0f) * scale);
         bool isChatActive = (unread > 0 || ChatWindow::IsOpen());
         buttons.push_back({ BTN_CHAT, Gdiplus::RectF(curX, btnY, btnChatW, btnHeight), chatText, chatHint, isChatActive });
         curX += btnChatW + gap;
 
-        // 7. Trình duyệt tệp (File Explorer)
-        float btnFileW = (float)std::round(96.0f * scale);
+        float btnFileW = (float)std::round(94.0f * scale);
         buttons.push_back({ BTN_FILE_EXP, Gdiplus::RectF(curX, btnY, btnFileW, btnHeight), L"Tệp tin", L"Ctrl+E", false });
         curX += btnFileW + gap;
 
-        // 8. Quản lý tác vụ (Task Manager)
-        float btnTaskW = (float)std::round(102.0f * scale);
+        float btnTaskW = (float)std::round(106.0f * scale);
         buttons.push_back({ BTN_TASK_MGR, Gdiplus::RectF(curX, btnY, btnTaskW, btnHeight), L"Tiến trình", L"Ctrl+Tab", false });
         curX += btnTaskW + gap;
 
-        // 9. Âm thanh (Mute & Volume)
         bool isMuted = AudioPlayer::IsMuted();
         std::wstring muteText = isMuted ? L"Tắt tiếng" : L"Âm thanh";
-        float btnMuteW = (float)std::round((isMuted ? 88.0f : 84.0f) * scale);
+        float btnMuteW = (float)std::round(106.0f * scale);
         buttons.push_back({ BTN_MUTE, Gdiplus::RectF(curX, btnY, btnMuteW, btnHeight), muteText, L"Ctrl+M", isMuted });
         curX += btnMuteW + gap;
 
-        float btnVolMiniW = (float)std::round(24.0f * scale);
+        float btnVolMiniW = (float)std::round(26.0f * scale);
         buttons.push_back({ BTN_VOL_DOWN, Gdiplus::RectF(curX, btnY, btnVolMiniW, btnHeight), L"−", L"", false });
         curX += btnVolMiniW + 2.0f * scale;
 
         int volPercent = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
-        float lblVolW = (float)std::round(46.0f * scale);
+        float lblVolW = (float)std::round(44.0f * scale);
         buttons.push_back({ BTN_NONE, Gdiplus::RectF(curX, btnY, lblVolW, btnHeight), std::to_wstring(volPercent) + L"%", L"", false });
         curX += lblVolW + 2.0f * scale;
 
@@ -188,9 +181,12 @@ namespace {
 
     ToolbarButtonId HitTestToolbar(HWND hwnd, int x, int y, int clientWidth, int tbHeight) {
         if (y < 0 || y >= tbHeight) return BTN_NONE;
+        float scale = GetDpiScale(hwnd);
+        float maxRight = (float)clientWidth - 162.0f * scale;
         auto buttons = BuildToolbarButtons(hwnd, clientWidth, tbHeight);
         Gdiplus::PointF pt((float)x, (float)y);
         for (const auto& btn : buttons) {
+            if (btn.rect.GetRight() > maxRight) continue;
             if (btn.id != BTN_NONE && btn.rect.Contains(pt)) {
                 return btn.id;
             }
@@ -226,10 +222,14 @@ namespace {
         sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
 
         Gdiplus::GraphicsPath path;
-        float radius = 5.0f * scale;
+        float radius = 6.0f * scale;
+        float badgeW = 140.0f * scale;
+        float badgeH = 30.0f * scale;
+        float badgeX = (float)width - badgeW - (12.0f * scale);
+        float badgeY = (float)(tbHeight - badgeH) / 2.0f;
 
         for (const auto& btn : buttons) {
-            if (btn.rect.GetRight() > (float)(width - 160 * scale)) continue;
+            if (btn.rect.GetRight() > badgeX - (10.0f * scale)) continue;
 
             AddRoundRectPath(path, btn.rect, radius);
 
@@ -278,97 +278,32 @@ namespace {
 
             Gdiplus::SolidBrush textBrush(textColor);
 
+            UiIcons::IconId iconId = UiIcons::ICON_COUNT;
             if (btn.id == BTN_MODE) {
-                bool isCtrl = InputHandler::IsControlling();
-                float dotSize = 7.0f * scale;
-                float dotX = btn.rect.X + 10.0f * scale;
-                float dotY = btn.rect.Y + (btn.rect.Height - dotSize) / 2.0f;
-                Gdiplus::Color dotColor = isCtrl ? Gdiplus::Color(255, 34, 197, 94) : Gdiplus::Color(255, 148, 154, 168);
-                Gdiplus::SolidBrush dotBrush(dotColor);
-                g.FillEllipse(&dotBrush, dotX, dotY, dotSize, dotSize);
-
-                Gdiplus::RectF textRect = btn.rect;
-                textRect.X += (dotSize + 4.0f * scale);
-                textRect.Width -= (dotSize + 4.0f * scale);
-                g.DrawString(btn.text.c_str(), -1, &fontBtn, textRect, &sfCenter, &textBrush);
-            } else if (btn.id == BTN_MUTE) {
-                bool isMuted = AudioPlayer::IsMuted();
-                float iconW = 12.0f * scale;
-                float iconX = btn.rect.X + 10.0f * scale;
-                float iconY = btn.rect.Y + (btn.rect.Height - 10.0f * scale) / 2.0f;
-                Gdiplus::SolidBrush iconBrush(textColor);
-
-                g.FillRectangle(&iconBrush, iconX, iconY + 3.0f * scale, 3.0f * scale, 4.0f * scale);
-
-                Gdiplus::PointF conePts[3] = {
-                    Gdiplus::PointF(iconX + 3.0f * scale, iconY + 3.0f * scale),
-                    Gdiplus::PointF(iconX + 7.0f * scale, iconY),
-                    Gdiplus::PointF(iconX + 7.0f * scale, iconY + 10.0f * scale)
-                };
-                g.FillPolygon(&iconBrush, conePts, 3);
-                if (isMuted) {
-                    Gdiplus::Pen slashPen(Gdiplus::Color(255, 239, 68, 68), 1.5f * scale);
-                    g.DrawLine(&slashPen, iconX, iconY, iconX + 11.0f * scale, iconY + 10.0f * scale);
-                } else {
-                    Gdiplus::Pen arcPen(textColor, 1.2f * scale);
-                    g.DrawArc(&arcPen, iconX + 5.0f * scale, iconY + 2.0f * scale, 6.0f * scale, 6.0f * scale, -45.0f, 90.0f);
-                }
-                Gdiplus::RectF textRect = btn.rect;
-                textRect.X += (iconW + 4.0f * scale);
-                textRect.Width -= (iconW + 4.0f * scale);
-                g.DrawString(btn.text.c_str(), -1, &fontBtn, textRect, &sfCenter, &textBrush);
-            } else if (btn.id == BTN_TASK_MGR) {
-                float iconW = 12.0f * scale;
-                float iconX = btn.rect.X + 10.0f * scale;
-                float iconY = btn.rect.Y + (btn.rect.Height - 11.0f * scale) / 2.0f;
-                Gdiplus::SolidBrush barBrush(textColor);
-                g.FillRectangle(&barBrush, iconX, iconY + 5.0f * scale, 2.5f * scale, 6.0f * scale);
-                g.FillRectangle(&barBrush, iconX + 4.0f * scale, iconY, 2.5f * scale, 11.0f * scale);
-                g.FillRectangle(&barBrush, iconX + 8.0f * scale, iconY + 3.0f * scale, 2.5f * scale, 8.0f * scale);
-                Gdiplus::RectF textRect = btn.rect;
-                textRect.X += (iconW + 4.0f * scale);
-                textRect.Width -= (iconW + 4.0f * scale);
-                g.DrawString(btn.text.c_str(), -1, &fontBtn, textRect, &sfCenter, &textBrush);
-            } else if (btn.id == BTN_FILE_EXP) {
-                float iconW = 13.0f * scale;
-                float iconX = btn.rect.X + 10.0f * scale;
-                float iconY = btn.rect.Y + (btn.rect.Height - 10.0f * scale) / 2.0f;
-                Gdiplus::SolidBrush folderBrush(textColor);
-                g.FillRectangle(&folderBrush, iconX, iconY, 5.0f * scale, 3.0f * scale);
-                g.FillRectangle(&folderBrush, iconX, iconY + 2.0f * scale, 12.0f * scale, 8.0f * scale);
-                Gdiplus::RectF textRect = btn.rect;
-                textRect.X += (iconW + 4.0f * scale);
-                textRect.Width -= (iconW + 4.0f * scale);
-                g.DrawString(btn.text.c_str(), -1, &fontBtn, textRect, &sfCenter, &textBrush);
+                iconId = InputHandler::IsControlling() ? UiIcons::ICON_CONTROL : UiIcons::ICON_VIEW_ONLY;
+            } else if (btn.id == BTN_FULLSCREEN) {
+                iconId = g_isFullscreen ? UiIcons::ICON_EXIT_FULLSCREEN : UiIcons::ICON_FULLSCREEN;
+            } else if (btn.id == BTN_CTRL_ALT_DEL) {
+                iconId = UiIcons::ICON_SHIELD_KEY;
+            } else if (btn.id == BTN_WIN_KEY) {
+                iconId = UiIcons::ICON_WINDOWS_KEY;
             } else if (btn.id == BTN_CHAT) {
-                float iconW = 12.0f * scale;
-                float iconX = btn.rect.X + 10.0f * scale;
-                float iconY = btn.rect.Y + (btn.rect.Height - 10.0f * scale) / 2.0f;
-                Gdiplus::SolidBrush chatBrush(textColor);
-                Gdiplus::RectF bubbleRect(iconX, iconY, 11.0f * scale, 7.5f * scale);
-                Gdiplus::GraphicsPath bubblePath;
-                AddRoundRectPath(bubblePath, bubbleRect, 2.0f * scale);
-                g.FillPath(&chatBrush, &bubblePath);
-                Gdiplus::PointF tailPts[3] = {
-                    Gdiplus::PointF(iconX + 2.0f * scale, iconY + 6.0f * scale),
-                    Gdiplus::PointF(iconX - 0.5f * scale, iconY + 10.0f * scale),
-                    Gdiplus::PointF(iconX + 5.5f * scale, iconY + 6.0f * scale)
-                };
-                g.FillPolygon(&chatBrush, tailPts, 3);
+                iconId = UiIcons::ICON_CHAT;
+            } else if (btn.id == BTN_FILE_EXP) {
+                iconId = UiIcons::ICON_FOLDER;
+            } else if (btn.id == BTN_TASK_MGR) {
+                iconId = UiIcons::ICON_TASK_MGR;
+            } else if (btn.id == BTN_MUTE) {
+                iconId = AudioPlayer::IsMuted() ? UiIcons::ICON_VOLUME_MUTE : UiIcons::ICON_VOLUME_ON;
+            }
 
-                Gdiplus::RectF textRect = btn.rect;
-                textRect.X += (iconW + 4.0f * scale);
-                textRect.Width -= (iconW + 4.0f * scale);
-                g.DrawString(btn.text.c_str(), -1, &fontBtn, textRect, &sfCenter, &textBrush);
+            if (iconId != UiIcons::ICON_COUNT) {
+                UiIcons::DrawButtonContent(g, iconId, btn.text.c_str(), fontBtn, btn.rect, textBrush, 16.0f * scale, 6.0f * scale);
             } else {
                 g.DrawString(btn.text.c_str(), -1, &fontBtn, btn.rect, &sfCenter, &textBrush);
             }
         }
 
-        float badgeW = 140.0f * scale;
-        float badgeH = 28.0f * scale;
-        float badgeX = (float)width - badgeW - (12.0f * scale);
-        float badgeY = (float)(tbHeight - badgeH) / 2.0f;
         Gdiplus::RectF badgeRect(badgeX, badgeY, badgeW, badgeH);
 
         AddRoundRectPath(path, badgeRect, radius);
