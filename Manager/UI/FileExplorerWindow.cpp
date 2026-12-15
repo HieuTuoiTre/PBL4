@@ -8,10 +8,12 @@
 
 #include <commctrl.h>
 #include <gdiplus.h>
+#include <objbase.h>
 #include <shlobj.h>
 #include <commdlg.h>
 #include <filesystem>
 #include <thread>
+#include <chrono>
 #include <atomic>
 #include <sstream>
 #include <vector>
@@ -76,6 +78,9 @@ namespace {
 
     std::atomic<bool> g_transferActive(false);
     std::atomic<bool> g_transferCancelled(false);
+    std::atomic<bool> g_downloadInBatch(false);
+    std::atomic<bool> g_uploadHadError(false);
+    std::atomic<uint32_t> g_dirSyncSeq(0);
     std::thread g_uploadThread;
     std::string g_batchRootName = "";
     uint32_t g_batchTotalFiles = 0;
@@ -86,6 +91,10 @@ namespace {
     uint32_t g_lastFinalCrc = 0;
     bool g_lastCrcValid = true;
     std::string g_lastErrorMessage = "";
+    std::string g_pendingSavePath = "";
+    std::string g_downloadBaseDir = "";
+    std::string g_lastSavedPath = "";
+    std::string g_lastUploadDest = "";
 
     CRITICAL_SECTION g_fileCs;
     bool g_csInit = false;
@@ -151,8 +160,33 @@ namespace {
         return buf;
     }
 
+    std::string GetDefaultDownloadsDir() {
+        wchar_t exePath[MAX_PATH] = { 0 };
+        DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::filesystem::path p(exePath);
+            std::filesystem::path dl = p.parent_path() / L"downloads";
+            return Utils::WideToUtf8(dl.wstring());
+        }
+        return "downloads";
+    }
+
+    void ReportTransferError(const std::string& msg) {
+        g_transferActive = false;
+        g_downloadInBatch = false;
+        g_uploadHadError = true;
+        if (g_csInit) {
+            EnterCriticalSection(&g_fileCs);
+            g_lastErrorMessage = msg;
+            g_pendingSavePath.clear();
+            g_fileMgr.AbortAndCleanup();
+            LeaveCriticalSection(&g_fileCs);
+        }
+        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_ERROR_MSG, 0, 0);
+    }
+
     std::wstring PickFile(HWND hParent) {
-        wchar_t szFile[MAX_PATH] = { 0 };
+        wchar_t szFile[1024] = { 0 };
         OPENFILENAMEW ofn = { 0 };
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hParent;
@@ -167,20 +201,53 @@ namespace {
         return L"";
     }
 
-    std::wstring PickFolder(HWND hParent) {
+    std::wstring PickSaveFile(HWND hParent, const std::wstring& defaultName) {
+        wchar_t szFile[1024] = { 0 };
+        wcsncpy_s(szFile, defaultName.c_str(), _TRUNCATE);
+
+        std::wstring initDirW = Utils::Utf8ToWide(GetDefaultDownloadsDir());
+        try {
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(initDirW), ec);
+        } catch (...) {}
+
+        OPENFILENAMEW ofn = { 0 };
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hParent;
+        ofn.lpstrFile = szFile;
+        ofn.nMaxFile = sizeof(szFile) / sizeof(wchar_t);
+        ofn.lpstrInitialDir = initDirW.c_str();
+        ofn.lpstrFilter = L"Mọi tệp tin (*.*)\0*.*\0";
+        ofn.nFilterIndex = 1;
+        ofn.lpstrTitle = L"Chọn vị trí lưu tệp tin";
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetSaveFileNameW(&ofn)) {
+            return szFile;
+        }
+        return L"";
+    }
+
+    std::wstring PickFolder(HWND hParent, const wchar_t* title = L"Chọn thư mục để tải lên máy từ xa:") {
         std::wstring folderPath;
+        wchar_t prevCwd[1024] = { 0 };
+        DWORD prevLen = GetCurrentDirectoryW(1024, prevCwd);
+        HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
         BROWSEINFOW bi = { 0 };
         bi.hwndOwner = hParent;
-        bi.lpszTitle = L"Chọn thư mục để tải lên máy từ xa:";
+        bi.lpszTitle = title;
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
         if (pidl) {
-            wchar_t path[MAX_PATH];
+            wchar_t path[1024] = { 0 };
             if (SHGetPathFromIDListW(pidl, path)) {
                 folderPath = path;
             }
             CoTaskMemFree(pidl);
         }
+
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        if (prevLen > 0 && prevLen < 1024) SetCurrentDirectoryW(prevCwd);
         return folderPath;
     }
 
@@ -391,14 +458,55 @@ namespace {
         }
     }
 
+    void StartDownloadItem(HWND hwnd, const std::wstring& nameW, bool isDir) {
+        if (!g_client) return;
+        if (g_transferActive.load()) {
+            MessageBoxW(hwnd, L"Đang có một tiến trình truyền tải khác đang chạy. Vui lòng đợi hoặc bấm 'Hủy tải'.", L"Thông báo", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+
+        std::string itemName = Utils::WideToUtf8(nameW);
+        std::string fullPath = g_curPath;
+        if (!fullPath.empty() && fullPath.back() != '\\' && fullPath.back() != '/') fullPath += "\\";
+        fullPath += itemName;
+
+        if (!isDir) {
+            std::wstring saveW = PickSaveFile(hwnd, nameW);
+            if (saveW.empty()) return;
+            std::string saveUtf8 = Utils::WideToUtf8(saveW);
+            EnterCriticalSection(&g_fileCs);
+            g_pendingSavePath = saveUtf8;
+            g_downloadBaseDir = GetDefaultDownloadsDir();
+            g_lastSavedPath = saveUtf8;
+            LeaveCriticalSection(&g_fileCs);
+            g_downloadInBatch = false;
+        } else {
+            std::wstring dirW = PickFolder(hwnd, L"Chọn thư mục để lưu:");
+            if (dirW.empty()) return;
+            std::string dirUtf8 = Utils::WideToUtf8(dirW);
+            EnterCriticalSection(&g_fileCs);
+            g_pendingSavePath.clear();
+            g_downloadBaseDir = dirUtf8;
+            g_lastSavedPath = dirUtf8;
+            LeaveCriticalSection(&g_fileCs);
+            g_downloadInBatch = true;
+        }
+
+        g_transferCancelled = false;
+        SetStatusText(hwnd, L"● Đang gửi yêu cầu tải về: " + nameW + L"...");
+        if (!g_client->SendPacket(Protocol::MSG_FILE_DOWNLOAD_REQ, fullPath.c_str(), (int)fullPath.size())) {
+            ReportTransferError("Không thể gửi yêu cầu tải về (mất kết nối với máy khách)!");
+        }
+    }
+
     void TriggerActionOnSelected(HWND hwnd) {
         if (!g_hFileList || !g_client) return;
         int sel = (int)SendMessageW(g_hFileList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
         if (sel == -1) return;
 
-        wchar_t nameBuf[260] = {0}, typeBuf[128] = {0};
+        wchar_t nameBuf[1024] = {0}, typeBuf[128] = {0};
         LVITEMW lvi = {};
-        lvi.iSubItem = 0; lvi.pszText = nameBuf; lvi.cchTextMax = 260;
+        lvi.iSubItem = 0; lvi.pszText = nameBuf; lvi.cchTextMax = 1024;
         SendMessageW(g_hFileList, LVM_GETITEMTEXTW, sel, (LPARAM)&lvi);
         lvi.iSubItem = 1; lvi.pszText = typeBuf; lvi.cchTextMax = 128;
         SendMessageW(g_hFileList, LVM_GETITEMTEXTW, sel, (LPARAM)&lvi);
@@ -422,13 +530,7 @@ namespace {
             SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
             g_client->SendPacket(Protocol::MSG_DIR_REQUEST, g_curPath.c_str(), (int)g_curPath.size());
         } else {
-            std::wstring confirmMsg = L"Bạn có muốn tải tệp '" + std::wstring(nameBuf) + L"' về máy không?";
-            if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Xác nhận tải tệp", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                std::string fullPath = g_curPath;
-                if (!fullPath.empty() && fullPath.back() != '\\' && fullPath.back() != '/') fullPath += "\\";
-                fullPath += itemName;
-                g_client->SendPacket(Protocol::MSG_FILE_DOWNLOAD_REQ, fullPath.c_str(), (int)fullPath.size());
-            }
+            StartDownloadItem(hwnd, nameBuf, false);
         }
     }
 
@@ -440,24 +542,37 @@ namespace {
             return;
         }
 
-        wchar_t nameBuf[260] = {0}, typeBuf[128] = {0};
+        wchar_t nameBuf[1024] = {0}, typeBuf[128] = {0};
         LVITEMW lvi = {};
-        lvi.iSubItem = 0; lvi.pszText = nameBuf; lvi.cchTextMax = 260;
+        lvi.iSubItem = 0; lvi.pszText = nameBuf; lvi.cchTextMax = 1024;
         SendMessageW(g_hFileList, LVM_GETITEMTEXTW, sel, (LPARAM)&lvi);
         lvi.iSubItem = 1; lvi.pszText = typeBuf; lvi.cchTextMax = 128;
         SendMessageW(g_hFileList, LVM_GETITEMTEXTW, sel, (LPARAM)&lvi);
 
-        if (wcscmp(typeBuf, L"[TẬP TIN]") == 0 || wcscmp(typeBuf, L"[THƯ MỤC]") == 0) {
-            std::wstring itemKind = (wcscmp(typeBuf, L"[THƯ MỤC]") == 0) ? L"thư mục" : L"tệp tin";
-            std::wstring confirmMsg = L"Bạn có muốn tải " + itemKind + L" '" + std::wstring(nameBuf) + L"' về máy không?";
-            if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Xác nhận tải về", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                std::string fullPath = g_curPath;
-                if (!fullPath.empty() && fullPath.back() != '\\' && fullPath.back() != '/') fullPath += "\\";
-                fullPath += Utils::WideToUtf8(nameBuf);
-                g_client->SendPacket(Protocol::MSG_FILE_DOWNLOAD_REQ, fullPath.c_str(), (int)fullPath.size());
-            }
+        if (wcscmp(typeBuf, L"[TẬP TIN]") == 0) {
+            StartDownloadItem(hwnd, nameBuf, false);
+        } else if (wcscmp(typeBuf, L"[THƯ MỤC]") == 0) {
+            StartDownloadItem(hwnd, nameBuf, true);
         } else {
             MessageBoxW(hwnd, L"Mục được chọn là ổ đĩa. Vui lòng chọn một tệp tin hoặc thư mục cụ thể!", L"Thông báo", MB_OK | MB_ICONINFORMATION);
+        }
+    }
+
+    void WaitForRemoteRefreshAck(const std::string& remoteDir) {
+        if (!g_client) return;
+        uint32_t seqBefore = g_dirSyncSeq.load();
+        bool sent = false;
+        if (remoteDir.empty()) {
+            sent = g_client->SendPacket(Protocol::MSG_DRIVE_LIST_REQUEST, nullptr, 0);
+        } else {
+            sent = g_client->SendPacket(Protocol::MSG_DIR_REQUEST, remoteDir.c_str(), (int)remoteDir.size());
+        }
+        if (!sent) return;
+        for (int i = 0; i < 300; ++i) {
+            if (g_dirSyncSeq.load() != seqBefore || g_uploadHadError.load() || g_transferCancelled.load()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
 
@@ -465,28 +580,29 @@ namespace {
         if (!g_client) return;
         g_transferActive = true;
         g_transferCancelled = false;
+        g_uploadHadError = false;
 
-        std::string localPath = Utils::WideToUtf8(localPathW);
-        std::filesystem::path p = std::filesystem::u8path(localPath);
-        std::string fileName = p.filename().u8string();
+        std::filesystem::path p(localPathW);
+        std::string fileName = Utils::WideToUtf8(p.filename().wstring());
         uint64_t fSize = 0;
         try {
             std::error_code ec;
             fSize = std::filesystem::file_size(p, ec);
         } catch (...) {}
 
-        // Calculate CRC32 of file
         uint32_t fileCrc = 0;
         {
             std::ifstream in(localPathW.c_str(), std::ios::binary);
-            if (in.is_open()) {
-                std::vector<char> buf(Protocol::FILE_CHUNK_SIZE);
-                while (in.good()) {
-                    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                    std::streamsize bytes = in.gcount();
-                    if (bytes > 0) {
-                        fileCrc = CRC32::Update(fileCrc, buf.data(), static_cast<size_t>(bytes));
-                    }
+            if (!in.is_open()) {
+                ReportTransferError("Không thể mở tệp nguồn để tải lên: " + fileName);
+                return;
+            }
+            std::vector<char> buf(Protocol::FILE_CHUNK_SIZE);
+            while (in.good()) {
+                in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                std::streamsize bytes = in.gcount();
+                if (bytes > 0) {
+                    fileCrc = CRC32::Update(fileCrc, buf.data(), static_cast<size_t>(bytes));
                 }
             }
         }
@@ -496,26 +612,33 @@ namespace {
         g_totalFileSize = fSize;
         g_downloadedBytes = 0;
         g_transferStartTimeMs = GetTickCount64();
+        g_lastUploadDest = remoteDir.empty() ? "uploads (cạnh Client.exe)" : remoteDir;
         LeaveCriticalSection(&g_fileCs);
 
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_START_DL, 0, 0);
 
-        // Send file header
+        if (!remoteDir.empty()) {
+            if (!g_client->SendPacket(Protocol::MSG_FILE_UPLOAD_REQ, remoteDir.c_str(), (int)remoteDir.size())) {
+                ReportTransferError("Không thể gửi thư mục đích tải lên (mất kết nối)!");
+                return;
+            }
+        }
+
         Protocol::FileHeaderPayload header = { 0 };
         header.fileSize = fSize;
         header.expectedCrc32 = fileCrc;
-        header.totalChunks = static_cast<uint32_t>((fSize + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
+        header.totalChunks = (fSize == 0) ? 0 : static_cast<uint32_t>((fSize + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
         header.isDirectory = 0;
         strncpy_s(header.relativePath, fileName.c_str(), sizeof(header.relativePath) - 1);
 
         if (!g_client->SendPacket(Protocol::MSG_FILE_INFO, (const char*)&header, sizeof(header))) {
-            g_transferActive = false;
+            ReportTransferError("Không thể gửi thông tin tệp tin (mất kết nối)!");
             return;
         }
 
         std::ifstream fileStream(localPathW.c_str(), std::ios::binary);
         if (!fileStream.is_open()) {
-            g_transferActive = false;
+            ReportTransferError("Không thể mở tệp nguồn để đọc: " + fileName);
             return;
         }
 
@@ -525,6 +648,7 @@ namespace {
 
         uint32_t chunkIdx = 0;
         uint32_t runningCrc = 0;
+        bool sendFailed = false;
 
         while (fileStream.good() && !g_transferCancelled) {
             fileStream.read(dataPtr, Protocol::FILE_CHUNK_SIZE);
@@ -536,6 +660,7 @@ namespace {
 
                 int pktLen = (int)(sizeof(Protocol::FileChunkHeader) + bytesRead);
                 if (!g_client->SendPacket(Protocol::MSG_FILE_CHUNK, chunkBuf.data(), pktLen)) {
+                    sendFailed = true;
                     break;
                 }
 
@@ -548,6 +673,11 @@ namespace {
         }
         fileStream.close();
 
+        if (sendFailed) {
+            ReportTransferError("Mất kết nối trong lúc tải tệp lên!");
+            return;
+        }
+
         if (g_transferCancelled) {
             Protocol::FileEndPayload endP = { 0, runningCrc, Protocol::FILE_STATUS_CANCEL };
             g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP));
@@ -556,18 +686,15 @@ namespace {
         }
 
         Protocol::FileEndPayload endP = { 0, runningCrc, Protocol::FILE_STATUS_SUCCESS };
-        g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP));
+        if (!g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP))) {
+            ReportTransferError("Không thể hoàn tất tải tệp lên (mất kết nối)!");
+            return;
+        }
 
-        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, (WPARAM)1, 0);
+        WaitForRemoteRefreshAck(remoteDir);
         g_transferActive = false;
-
-        // Refresh remote file list so the uploaded file shows up
-        if (g_client) {
-            if (remoteDir.empty()) {
-                g_client->SendPacket(Protocol::MSG_DRIVE_LIST_REQUEST, nullptr, 0);
-            } else {
-                g_client->SendPacket(Protocol::MSG_DIR_REQUEST, remoteDir.c_str(), (int)remoteDir.size());
-            }
+        if (!g_transferCancelled && !g_uploadHadError && g_hFileWnd) {
+            PostMessageW(g_hFileWnd, WM_FILE_END_DL, (WPARAM)1, (LPARAM)1);
         }
     }
 
@@ -575,10 +702,13 @@ namespace {
         if (!g_client) return;
         g_transferActive = true;
         g_transferCancelled = false;
+        g_uploadHadError = false;
 
-        std::string localRoot = Utils::WideToUtf8(localFolderW);
-        std::filesystem::path rootP = std::filesystem::u8path(localRoot);
-        std::string folderName = rootP.filename().u8string();
+        std::filesystem::path rootP(localFolderW);
+        std::string folderName = Utils::WideToUtf8(rootP.filename().wstring());
+        if (folderName.empty()) {
+            folderName = Utils::WideToUtf8(rootP.parent_path().filename().wstring());
+        }
 
         struct LocalItem {
             std::string relPath;
@@ -589,6 +719,9 @@ namespace {
         };
 
         std::vector<LocalItem> items;
+        if (!folderName.empty()) {
+            items.push_back({ folderName, localFolderW, 0, 0, true });
+        }
         uint64_t totalBytes = 0;
         uint32_t totalFiles = 0;
 
@@ -598,7 +731,7 @@ namespace {
             for (const auto& entry : std::filesystem::recursive_directory_iterator(canonicalRoot, std::filesystem::directory_options::skip_permission_denied)) {
                 try {
                     auto rel = std::filesystem::relative(entry.path(), canonicalRoot);
-                    std::string relStr = rel.u8string();
+                    std::string relStr = Utils::WideToUtf8(rel.wstring());
                     for (char& c : relStr) {
                         if (c == '\\') c = '/';
                     }
@@ -644,29 +777,43 @@ namespace {
         g_batchTotalBytes = totalBytes;
         g_batchTransferredBytes = 0;
         g_transferStartTimeMs = GetTickCount64();
+        g_lastUploadDest = remoteDir.empty() ? "uploads (cạnh Client.exe)" : remoteDir;
         LeaveCriticalSection(&g_fileCs);
 
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_START_DL, 0, 0);
 
-        // Send batch start
+        if (!remoteDir.empty()) {
+            if (!g_client->SendPacket(Protocol::MSG_FILE_UPLOAD_REQ, remoteDir.c_str(), (int)remoteDir.size())) {
+                ReportTransferError("Không thể gửi thư mục đích tải lên (mất kết nối)!");
+                return;
+            }
+        }
+
         Protocol::FileBatchStartPayload batch = { 0 };
         batch.totalFiles = totalFiles;
         batch.totalBytes = totalBytes;
         strncpy_s(batch.rootName, folderName.c_str(), sizeof(batch.rootName) - 1);
-        g_client->SendPacket(Protocol::MSG_FILE_BATCH_START, (const char*)&batch, sizeof(batch));
+        if (!g_client->SendPacket(Protocol::MSG_FILE_BATCH_START, (const char*)&batch, sizeof(batch))) {
+            ReportTransferError("Không thể bắt đầu tải thư mục lên (mất kết nối)!");
+            return;
+        }
 
+        bool sendFailed = false;
         uint32_t fileIdx = 0;
         for (const auto& item : items) {
-            if (g_transferCancelled) break;
+            if (g_transferCancelled || g_uploadHadError) break;
 
             Protocol::FileHeaderPayload header = { 0 };
             header.fileSize = item.size;
             header.expectedCrc32 = item.crc;
-            header.totalChunks = static_cast<uint32_t>((item.size + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
+            header.totalChunks = (item.size == 0) ? 0 : static_cast<uint32_t>((item.size + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
             header.isDirectory = item.isDir ? 1 : 0;
             strncpy_s(header.relativePath, item.relPath.c_str(), sizeof(header.relativePath) - 1);
 
-            if (!g_client->SendPacket(Protocol::MSG_FILE_INFO, (const char*)&header, sizeof(header))) break;
+            if (!g_client->SendPacket(Protocol::MSG_FILE_INFO, (const char*)&header, sizeof(header))) {
+                sendFailed = true;
+                break;
+            }
 
             if (item.isDir) continue;
 
@@ -680,7 +827,7 @@ namespace {
             uint32_t chunkIdx = 0;
             uint32_t runningCrc = 0;
 
-            while (fileStream.good() && !g_transferCancelled) {
+            while (fileStream.good() && !g_transferCancelled && !g_uploadHadError) {
                 fileStream.read(dataPtr, Protocol::FILE_CHUNK_SIZE);
                 std::streamsize bytesRead = fileStream.gcount();
                 if (bytesRead > 0) {
@@ -689,7 +836,10 @@ namespace {
                     runningCrc = CRC32::Update(runningCrc, dataPtr, static_cast<size_t>(bytesRead));
 
                     int pktLen = (int)(sizeof(Protocol::FileChunkHeader) + bytesRead);
-                    if (!g_client->SendPacket(Protocol::MSG_FILE_CHUNK, chunkBuf.data(), pktLen)) break;
+                    if (!g_client->SendPacket(Protocol::MSG_FILE_CHUNK, chunkBuf.data(), pktLen)) {
+                        sendFailed = true;
+                        break;
+                    }
 
                     EnterCriticalSection(&g_fileCs);
                     g_downloadedBytes += static_cast<uint64_t>(bytesRead);
@@ -701,6 +851,8 @@ namespace {
             }
             fileStream.close();
 
+            if (sendFailed) break;
+
             if (g_transferCancelled) {
                 Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_CANCEL };
                 g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP));
@@ -708,23 +860,26 @@ namespace {
             }
 
             Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_SUCCESS };
-            g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP));
+            if (!g_client->SendPacket(Protocol::MSG_FILE_END, (const char*)&endP, sizeof(endP))) {
+                sendFailed = true;
+                break;
+            }
             fileIdx++;
+        }
+
+        if (sendFailed) {
+            ReportTransferError("Mất kết nối trong lúc tải thư mục lên!");
+            return;
         }
 
         if (!g_transferCancelled) {
             g_client->SendPacket(Protocol::MSG_FILE_BATCH_END, nullptr, 0);
-            if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, (WPARAM)1, 0);
         }
-        g_transferActive = false;
 
-        // Refresh remote directory
-        if (g_client) {
-            if (remoteDir.empty()) {
-                g_client->SendPacket(Protocol::MSG_DRIVE_LIST_REQUEST, nullptr, 0);
-            } else {
-                g_client->SendPacket(Protocol::MSG_DIR_REQUEST, remoteDir.c_str(), (int)remoteDir.size());
-            }
+        WaitForRemoteRefreshAck(remoteDir);
+        g_transferActive = false;
+        if (!g_transferCancelled && !g_uploadHadError && g_hFileWnd) {
+            PostMessageW(g_hFileWnd, WM_FILE_END_DL, (WPARAM)1, (LPARAM)1);
         }
     }
 
@@ -1180,32 +1335,56 @@ namespace {
 
             case WM_FILE_END_DL: {
                 bool crcOk = (wp != 0);
+                bool isUpload = (lp != 0);
+                if (isUpload && g_uploadHadError.load()) return 0;
+
                 EnterCriticalSection(&g_fileCs);
                 std::string dlName = g_downloadingFile;
                 uint64_t total = g_totalFileSize;
+                std::string savedPath = g_lastSavedPath;
+                std::string uploadDest = g_lastUploadDest;
                 LeaveCriticalSection(&g_fileCs);
 
                 SetProgressState(hwnd, false, 0);
 
+                std::wstring nameW = Utils::Utf8ToWide(dlName);
                 std::wstring statusStr;
-                if (crcOk) {
-                    statusStr = L"✓ Đã hoàn tất: " + Utils::Utf8ToWide(dlName) + L" (" + FormatBytes(total) + L") • Xác thực toàn vẹn CRC32 khớp 100%";
+                if (crcOk && !isUpload) {
+                    std::wstring savedW = Utils::Utf8ToWide(savedPath);
+                    statusStr = L"✓ Đã tải xong và lưu thành công: " + savedW;
+                    SetStatusText(hwnd, statusStr);
+                    std::wstring popupMsg = L"Đã tải xong và lưu thành công!\n\nTệp: " + nameW + L" (" + FormatBytes(total) + L")\nVị trí lưu: " + savedW;
+                    MessageBoxW(hwnd, popupMsg.c_str(), L"Tải về thành công", MB_OK | MB_ICONINFORMATION);
+                } else if (crcOk && isUpload) {
+                    std::wstring destW = Utils::Utf8ToWide(uploadDest);
+                    statusStr = L"✓ Đã tải lên và lưu thành công: " + nameW + L" → " + destW;
+                    SetStatusText(hwnd, statusStr);
+                    std::wstring popupMsg = L"Đã tải lên và lưu thành công!\n\nMục: " + nameW + L" (" + FormatBytes(total) + L")\nThư mục đích: " + destW;
+                    MessageBoxW(hwnd, popupMsg.c_str(), L"Tải lên thành công", MB_OK | MB_ICONINFORMATION);
                 } else {
-                    statusStr = L"✖ Lỗi toàn vẹn dữ liệu: " + Utils::Utf8ToWide(dlName) + L" có mã CRC32 không khớp! Tệp tạm thời đã bị xóa an toàn.";
+                    statusStr = L"✖ Lỗi toàn vẹn dữ liệu: " + nameW + L" có mã CRC32 không khớp! Tệp tạm thời đã bị xóa an toàn.";
+                    SetStatusText(hwnd, statusStr);
+                    MessageBoxW(hwnd, statusStr.c_str(), L"Lỗi truyền tải", MB_OK | MB_ICONERROR);
                 }
-                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
             case WM_FILE_BATCH_END_MSG: {
                 EnterCriticalSection(&g_fileCs);
                 std::string rootName = g_batchRootName;
+                std::string baseDir = g_downloadBaseDir.empty() ? GetDefaultDownloadsDir() : g_downloadBaseDir;
                 LeaveCriticalSection(&g_fileCs);
 
                 SetProgressState(hwnd, false, 0);
-                std::wstring statusStr = L"✓ Đã hoàn tất toàn bộ cây thư mục/batch: " + Utils::Utf8ToWide(rootName) +
-                                         L" • Tất cả các tệp đều đã được kiểm tra toàn vẹn CRC32 thành công";
+                std::wstring rootW = Utils::Utf8ToWide(rootName);
+                std::wstring savedW = Utils::Utf8ToWide(baseDir);
+                if (!rootW.empty()) {
+                    savedW = (std::filesystem::path(savedW) / std::filesystem::path(rootW)).wstring();
+                }
+                std::wstring statusStr = L"✓ Đã tải xong thư mục '" + rootW + L"' và lưu thành công tại: " + savedW;
                 SetStatusText(hwnd, statusStr);
+                std::wstring popupMsg = L"Đã tải xong và lưu thành công!\n\nThư mục: " + rootW + L"\nVị trí lưu: " + savedW;
+                MessageBoxW(hwnd, popupMsg.c_str(), L"Tải về thành công", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
 
@@ -1224,6 +1403,7 @@ namespace {
                 SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✖ Lỗi truyền tải: " + Utils::Utf8ToWide(errMsg);
                 SetStatusText(hwnd, statusStr);
+                MessageBoxW(hwnd, statusStr.c_str(), L"Lỗi truyền tải", MB_OK | MB_ICONERROR);
                 return 0;
             }
 
@@ -1258,8 +1438,12 @@ namespace {
                         return 0;
                     }
                     if (id == IDC_FILE_UPLOAD_FILE) {
+                        if (g_transferActive.load()) {
+                            MessageBoxW(hwnd, L"Đang có một tiến trình truyền tải khác đang chạy. Vui lòng đợi hoặc bấm 'Hủy tải'.", L"Thông báo", MB_OK | MB_ICONINFORMATION);
+                            return 0;
+                        }
                         std::wstring localFile = PickFile(hwnd);
-                        if (!localFile.empty() && !g_transferActive) {
+                        if (!localFile.empty()) {
                             if (g_uploadThread.joinable()) g_uploadThread.join();
                             std::string targetDir = g_curPath;
                             g_uploadThread = std::thread([localFile, targetDir]() {
@@ -1269,8 +1453,12 @@ namespace {
                         return 0;
                     }
                     if (id == IDC_FILE_UPLOAD_DIR) {
+                        if (g_transferActive.load()) {
+                            MessageBoxW(hwnd, L"Đang có một tiến trình truyền tải khác đang chạy. Vui lòng đợi hoặc bấm 'Hủy tải'.", L"Thông báo", MB_OK | MB_ICONINFORMATION);
+                            return 0;
+                        }
                         std::wstring localFolder = PickFolder(hwnd);
-                        if (!localFolder.empty() && !g_transferActive) {
+                        if (!localFolder.empty()) {
                             if (g_uploadThread.joinable()) g_uploadThread.join();
                             std::string targetDir = g_curPath;
                             g_uploadThread = std::thread([localFolder, targetDir]() {
@@ -1404,6 +1592,14 @@ namespace {
                 if (g_uploadThread.joinable()) {
                     g_uploadThread.join();
                 }
+                if (g_csInit) {
+                    EnterCriticalSection(&g_fileCs);
+                    g_fileMgr.AbortAndCleanup();
+                    g_pendingSavePath.clear();
+                    LeaveCriticalSection(&g_fileCs);
+                }
+                g_transferActive = false;
+                g_downloadInBatch = false;
                 if (g_hImageList) {
                     ImageList_Destroy(g_hImageList);
                     g_hImageList = NULL;
@@ -1468,6 +1664,7 @@ namespace FileExplorerWindow {
     }
 
     void OnDriveListResponse(const std::string& content) {
+        g_dirSyncSeq.fetch_add(1);
         if (!g_csInit || !g_hFileWnd) return;
         EnterCriticalSection(&g_fileCs);
         g_pendingDriveContent = content;
@@ -1476,6 +1673,7 @@ namespace FileExplorerWindow {
     }
 
     void OnDirResponse(const std::string& content) {
+        g_dirSyncSeq.fetch_add(1);
         if (!g_csInit || !g_hFileWnd) return;
         EnterCriticalSection(&g_fileCs);
         g_pendingDirContent = content;
@@ -1488,19 +1686,32 @@ namespace FileExplorerWindow {
         EnterCriticalSection(&g_fileCs);
         std::string safeFileName = PathSanitizer::SanitizeFileName(info.fileName);
         std::string safePath;
-        if (!PathSanitizer::ResolveSafePath("downloads", safeFileName, safePath)) {
-            LeaveCriticalSection(&g_fileCs);
-            return;
+        if (!g_downloadInBatch.load() && !g_pendingSavePath.empty()) {
+            safePath = g_pendingSavePath;
+            g_pendingSavePath.clear();
+        } else {
+            std::string baseDir = g_downloadBaseDir.empty() ? GetDefaultDownloadsDir() : g_downloadBaseDir;
+            if (!PathSanitizer::ResolveSafePath(baseDir, safeFileName, safePath)) {
+                LeaveCriticalSection(&g_fileCs);
+                ReportTransferError("Đường dẫn lưu tệp không hợp lệ: " + safeFileName);
+                return;
+            }
         }
 
         g_downloadingFile = safeFileName;
         g_totalFileSize = info.fileSize;
         g_downloadedBytes = 0;
         g_transferStartTimeMs = GetTickCount64();
+        g_lastSavedPath = safePath;
 
-        g_fileMgr.OpenForWrite(safePath, info.fileSize, 0);
+        bool opened = g_fileMgr.OpenForWrite(safePath, info.fileSize, 0);
         LeaveCriticalSection(&g_fileCs);
 
+        if (!opened) {
+            ReportTransferError("Không thể tạo/ghi tệp: " + safePath + " (kiểm tra quyền ghi hoặc tệp đang mở)");
+            return;
+        }
+        g_transferActive = true;
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_START_DL, 0, 0);
     }
 
@@ -1510,16 +1721,31 @@ namespace FileExplorerWindow {
         std::string relPath = header.relativePath;
 
         std::string safePath;
-        if (!PathSanitizer::ResolveSafePath("downloads", relPath, safePath)) {
-            LeaveCriticalSection(&g_fileCs);
-            return;
+        if (!header.isDirectory && !g_downloadInBatch.load() && !g_pendingSavePath.empty()) {
+            safePath = g_pendingSavePath;
+            g_pendingSavePath.clear();
+        } else {
+            std::string baseDir = g_downloadBaseDir.empty() ? GetDefaultDownloadsDir() : g_downloadBaseDir;
+            if (!PathSanitizer::ResolveSafePath(baseDir, relPath, safePath)) {
+                LeaveCriticalSection(&g_fileCs);
+                ReportTransferError("Đường dẫn lưu không hợp lệ: " + relPath);
+                return;
+            }
         }
 
         if (header.isDirectory) {
+            bool dirFailed = false;
             try {
-                std::filesystem::create_directories(std::filesystem::u8path(safePath));
-            } catch (...) {}
+                std::error_code ec;
+                std::filesystem::create_directories(std::filesystem::u8path(safePath), ec);
+                dirFailed = static_cast<bool>(ec);
+            } catch (...) {
+                dirFailed = true;
+            }
             LeaveCriticalSection(&g_fileCs);
+            if (dirFailed) {
+                ReportTransferError("Không thể tạo thư mục: " + safePath + " (kiểm tra quyền ghi)");
+            }
             return;
         }
 
@@ -1527,10 +1753,16 @@ namespace FileExplorerWindow {
         g_totalFileSize = header.fileSize;
         g_downloadedBytes = 0;
         g_transferStartTimeMs = GetTickCount64();
+        g_lastSavedPath = safePath;
 
-        g_fileMgr.OpenForWrite(safePath, header.fileSize, header.expectedCrc32);
+        bool opened = g_fileMgr.OpenForWrite(safePath, header.fileSize, header.expectedCrc32);
         LeaveCriticalSection(&g_fileCs);
 
+        if (!opened) {
+            ReportTransferError("Không thể tạo/ghi tệp: " + safePath + " (kiểm tra quyền ghi hoặc tệp đang mở)");
+            return;
+        }
+        g_transferActive = true;
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_START_DL, 0, 0);
     }
 
@@ -1541,6 +1773,10 @@ namespace FileExplorerWindow {
         g_batchTotalFiles = batch.totalFiles;
         g_batchTotalBytes = batch.totalBytes;
         g_batchTransferredBytes = 0;
+        if (g_downloadBaseDir.empty()) {
+            g_downloadBaseDir = GetDefaultDownloadsDir();
+        }
+        g_downloadInBatch = true;
         g_transferActive = true;
         g_transferCancelled = false;
         LeaveCriticalSection(&g_fileCs);
@@ -1551,6 +1787,7 @@ namespace FileExplorerWindow {
     void OnFileBatchEnd() {
         if (!g_csInit) return;
         g_transferActive = false;
+        g_downloadInBatch = false;
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_BATCH_END_MSG, 0, 0);
     }
 
@@ -1569,46 +1806,81 @@ namespace FileExplorerWindow {
         }
 
         EnterCriticalSection(&g_fileCs);
-        g_fileMgr.WriteChunk(actualData, actualLen);
-        g_downloadedBytes += actualLen;
-        g_batchTransferredBytes += actualLen;
+        bool wrote = g_fileMgr.IsOpen() && g_fileMgr.WriteChunk(actualData, actualLen);
+        if (wrote) {
+            g_downloadedBytes += actualLen;
+            g_batchTransferredBytes += actualLen;
+        }
         LeaveCriticalSection(&g_fileCs);
 
-        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_CHUNK_DL, 0, 0);
+        if (wrote && g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_CHUNK_DL, 0, 0);
     }
 
     void OnFileEnd() {
         if (!g_csInit) return;
         EnterCriticalSection(&g_fileCs);
+        if (!g_fileMgr.IsOpen()) {
+            LeaveCriticalSection(&g_fileCs);
+            return;
+        }
         bool crcValid = true;
-        g_fileMgr.FinalizeFile(&crcValid);
+        bool ok = g_fileMgr.FinalizeFile(&crcValid);
+        std::string savedPath = g_lastSavedPath;
         LeaveCriticalSection(&g_fileCs);
 
-        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, crcValid ? 1 : 0, 0);
+        if (!crcValid) {
+            g_transferActive = false;
+            g_downloadInBatch = false;
+            if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, 0, 0);
+        } else if (!ok) {
+            ReportTransferError("Không thể lưu hoàn tất tệp (lỗi đổi tên/ghi đè tệp đích): " + savedPath);
+        } else if (!g_downloadInBatch.load()) {
+            g_transferActive = false;
+            if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, 1, 0);
+        }
     }
 
     void OnFileEndPayload(const Protocol::FileEndPayload& endP) {
         if (!g_csInit) return;
         EnterCriticalSection(&g_fileCs);
-        bool crcValid = false;
         if (endP.status == Protocol::FILE_STATUS_CANCEL) {
             g_fileMgr.AbortAndCleanup();
+            g_pendingSavePath.clear();
             LeaveCriticalSection(&g_fileCs);
+            g_transferActive = false;
+            g_downloadInBatch = false;
             if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_CANCEL_MSG, 0, 0);
             return;
         }
+        if (!g_fileMgr.IsOpen()) {
+            LeaveCriticalSection(&g_fileCs);
+            return;
+        }
 
-        g_fileMgr.FinalizeFile(&crcValid);
+        bool crcValid = false;
+        bool ok = g_fileMgr.FinalizeFile(&crcValid);
+        std::string savedPath = g_lastSavedPath;
         LeaveCriticalSection(&g_fileCs);
 
-        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, crcValid ? 1 : 0, 0);
+        if (!crcValid) {
+            g_transferActive = false;
+            g_downloadInBatch = false;
+            if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, 0, 0);
+        } else if (!ok) {
+            ReportTransferError("Không thể lưu hoàn tất tệp (lỗi đổi tên/ghi đè tệp đích): " + savedPath);
+        } else if (!g_downloadInBatch.load()) {
+            g_transferActive = false;
+            if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_END_DL, 1, 0);
+        }
     }
 
     void OnFileCancel() {
         if (!g_csInit) return;
         g_transferCancelled = true;
         g_transferActive = false;
+        g_downloadInBatch = false;
         EnterCriticalSection(&g_fileCs);
+        g_pendingSavePath.clear();
         g_fileMgr.AbortAndCleanup();
         LeaveCriticalSection(&g_fileCs);
 
@@ -1616,14 +1888,7 @@ namespace FileExplorerWindow {
     }
 
     void OnFileError(const std::string& errMsg) {
-        if (!g_csInit) return;
-        g_transferActive = false;
-        EnterCriticalSection(&g_fileCs);
-        g_lastErrorMessage = errMsg;
-        g_fileMgr.AbortAndCleanup();
-        LeaveCriticalSection(&g_fileCs);
-
-        if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_ERROR_MSG, 0, 0);
+        ReportTransferError(errMsg);
     }
 
     bool IsTransferActive() {
@@ -1633,10 +1898,12 @@ namespace FileExplorerWindow {
     void CancelCurrentTransfer() {
         g_transferCancelled = true;
         g_transferActive = false;
+        g_downloadInBatch = false;
         if (g_client) {
             g_client->SendPacket(Protocol::MSG_FILE_CANCEL, nullptr, 0);
         }
         EnterCriticalSection(&g_fileCs);
+        g_pendingSavePath.clear();
         g_fileMgr.AbortAndCleanup();
         LeaveCriticalSection(&g_fileCs);
 

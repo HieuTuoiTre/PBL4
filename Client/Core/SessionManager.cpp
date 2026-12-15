@@ -38,6 +38,19 @@ namespace {
     std::atomic<bool> g_fileTransferCancel(false);
     FileWorker g_clientUploadWorker;
     std::string g_uploadTargetDir = "";
+    bool g_uploadInBatch = false;
+    bool g_uploadFileOpen = false;
+    bool g_uploadRejected = false;
+
+    std::string GetDefaultClientUploadDir() {
+        wchar_t exePath[MAX_PATH] = {0};
+        DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::filesystem::path p(exePath);
+            return (p.parent_path() / L"uploads").u8string();
+        }
+        return "uploads";
+    }
 
     std::string g_expectedSessionToken = "";
     std::mutex g_tokenMutex;
@@ -269,19 +282,36 @@ namespace {
                     }
                     g_downloadThread = std::thread([reqPath]() {
                         g_fileTransferCancel = false;
-                        auto items = FileWorker::ScanDirectoryTree(reqPath);
-                        if (items.empty()) {
+
+                        bool exists = false;
+                        bool isDir = false;
+                        std::string rootName = "";
+                        try {
+                            std::filesystem::path rp = std::filesystem::u8path(reqPath);
+                            std::error_code ec;
+                            exists = std::filesystem::exists(rp, ec);
+                            isDir = exists && std::filesystem::is_directory(rp, ec);
+                            rootName = rp.filename().u8string();
+                            if (rootName.empty()) {
+                                rootName = rp.parent_path().filename().u8string();
+                            }
+                        } catch (...) {}
+
+                        if (!exists) {
                             std::string err = "ERROR: Duong dan khong hop le hoac khong ton tai!";
                             g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
                             return;
                         }
 
-                        bool isDir = false;
-                        try {
-                            isDir = std::filesystem::is_directory(std::filesystem::u8path(reqPath));
-                        } catch (...) {}
+                        auto items = FileWorker::ScanDirectoryTree(reqPath);
+                        if (!isDir && items.empty()) {
+                            std::string err = "ERROR: Khong the doc tep tin hoac tep khong ton tai!";
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                            return;
+                        }
 
-                        if (isDir || items.size() > 1) {
+                        bool isBatch = isDir || items.size() > 1;
+                        if (isBatch) {
                             uint64_t totalBytes = 0;
                             uint32_t totalFiles = 0;
                             for (const auto& it : items) {
@@ -293,66 +323,100 @@ namespace {
                             Protocol::FileBatchStartPayload batch = {0};
                             batch.totalFiles = totalFiles;
                             batch.totalBytes = totalBytes;
-                            std::string rootName = "";
-                            try {
-                                rootName = std::filesystem::u8path(reqPath).filename().u8string();
-                            } catch (...) {}
                             strncpy_s(batch.rootName, rootName.c_str(), sizeof(batch.rootName) - 1);
                             g_controlServer.SendPacket(Protocol::MSG_FILE_BATCH_START, (char*)&batch, sizeof(batch));
+
+                            if (isDir && !rootName.empty()) {
+                                Protocol::FileHeaderPayload rootHdr = {0};
+                                rootHdr.isDirectory = 1;
+                                strncpy_s(rootHdr.relativePath, rootName.c_str(), sizeof(rootHdr.relativePath) - 1);
+                                g_controlServer.SendPacket(Protocol::MSG_FILE_INFO, (char*)&rootHdr, sizeof(rootHdr));
+                            }
                         }
 
+                        bool hadError = false;
                         uint32_t fileIdx = 0;
                         for (const auto& it : items) {
                             if (g_fileTransferCancel || !g_isConnected) break;
 
-                            Protocol::FileHeaderPayload header = {0};
-                            header.fileSize = it.fileSize;
-                            header.expectedCrc32 = it.crc32;
-                            header.totalChunks = (uint32_t)((it.fileSize + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
-                            header.isDirectory = it.isDirectory ? 1 : 0;
-                            strncpy_s(header.relativePath, it.relativePath.c_str(), sizeof(header.relativePath) - 1);
-
-                            if (!g_controlServer.SendPacket(Protocol::MSG_FILE_INFO, (char*)&header, sizeof(header))) break;
+                            std::string relPath = it.relativePath;
+                            if (isDir && !rootName.empty()) {
+                                relPath = relPath.empty() ? rootName : (rootName + "/" + relPath);
+                            }
 
                             if (it.isDirectory) {
+                                Protocol::FileHeaderPayload header = {0};
+                                header.isDirectory = 1;
+                                strncpy_s(header.relativePath, relPath.c_str(), sizeof(header.relativePath) - 1);
+                                if (!g_controlServer.SendPacket(Protocol::MSG_FILE_INFO, (char*)&header, sizeof(header))) {
+                                    hadError = true;
+                                    break;
+                                }
                                 continue;
                             }
 
                             FileWorker worker;
-                            if (worker.OpenFileForRead(it.fullPath)) {
-                                std::vector<char> buffer(Protocol::FILE_CHUNK_SIZE + sizeof(Protocol::FileChunkHeader));
-                                Protocol::FileChunkHeader* chkHdr = (Protocol::FileChunkHeader*)buffer.data();
-                                char* chunkData = buffer.data() + sizeof(Protocol::FileChunkHeader);
+                            if (!worker.OpenFileForRead(it.fullPath)) {
+                                std::string err = "ERROR: Khong the mo tep de doc (co the dang bi khoa hoac thieu quyen): " + relPath;
+                                g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                                hadError = true;
+                                break;
+                            }
 
-                                uint32_t chunkIdx = 0;
-                                uint32_t runningCrc = 0;
+                            Protocol::FileHeaderPayload header = {0};
+                            header.fileSize = it.fileSize;
+                            header.expectedCrc32 = it.crc32;
+                            header.totalChunks = (it.fileSize == 0) ? 0 : (uint32_t)((it.fileSize + Protocol::FILE_CHUNK_SIZE - 1) / Protocol::FILE_CHUNK_SIZE);
+                            header.isDirectory = 0;
+                            strncpy_s(header.relativePath, relPath.c_str(), sizeof(header.relativePath) - 1);
 
-                                while (!worker.IsEOF() && g_isConnected && !g_fileTransferCancel) {
-                                    int bytesRead = worker.ReadNextChunk(chunkData, Protocol::FILE_CHUNK_SIZE);
-                                    if (bytesRead > 0) {
-                                        chkHdr->chunkIndex = chunkIdx++;
-                                        chkHdr->dataLength = static_cast<uint32_t>(bytesRead);
-                                        runningCrc = CRC32::Update(runningCrc, chunkData, bytesRead);
+                            if (!g_controlServer.SendPacket(Protocol::MSG_FILE_INFO, (char*)&header, sizeof(header))) {
+                                worker.CloseFile();
+                                hadError = true;
+                                break;
+                            }
 
-                                        int pktLen = (int)(sizeof(Protocol::FileChunkHeader) + bytesRead);
-                                        if (!g_controlServer.SendPacket(Protocol::MSG_FILE_CHUNK, buffer.data(), pktLen)) break;
+                            std::vector<char> buffer(Protocol::FILE_CHUNK_SIZE + sizeof(Protocol::FileChunkHeader));
+                            Protocol::FileChunkHeader* chkHdr = (Protocol::FileChunkHeader*)buffer.data();
+                            char* chunkData = buffer.data() + sizeof(Protocol::FileChunkHeader);
+
+                            uint32_t chunkIdx = 0;
+                            uint32_t runningCrc = 0;
+                            bool sendFailed = false;
+
+                            while (!worker.IsEOF() && g_isConnected && !g_fileTransferCancel) {
+                                int bytesRead = worker.ReadNextChunk(chunkData, Protocol::FILE_CHUNK_SIZE);
+                                if (bytesRead > 0) {
+                                    chkHdr->chunkIndex = chunkIdx++;
+                                    chkHdr->dataLength = static_cast<uint32_t>(bytesRead);
+                                    runningCrc = CRC32::Update(runningCrc, chunkData, bytesRead);
+
+                                    int pktLen = (int)(sizeof(Protocol::FileChunkHeader) + bytesRead);
+                                    if (!g_controlServer.SendPacket(Protocol::MSG_FILE_CHUNK, buffer.data(), pktLen)) {
+                                        sendFailed = true;
+                                        break;
                                     }
                                 }
-                                worker.CloseFile();
-
-                                if (g_fileTransferCancel) {
-                                    Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_CANCEL };
-                                    g_controlServer.SendPacket(Protocol::MSG_FILE_END, (char*)&endP, sizeof(endP));
-                                    break;
-                                }
-
-                                Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_SUCCESS };
-                                g_controlServer.SendPacket(Protocol::MSG_FILE_END, (char*)&endP, sizeof(endP));
-                                fileIdx++;
                             }
+                            worker.CloseFile();
+
+                            if (sendFailed) {
+                                hadError = true;
+                                break;
+                            }
+
+                            if (g_fileTransferCancel) {
+                                Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_CANCEL };
+                                g_controlServer.SendPacket(Protocol::MSG_FILE_END, (char*)&endP, sizeof(endP));
+                                break;
+                            }
+
+                            Protocol::FileEndPayload endP = { fileIdx, runningCrc, Protocol::FILE_STATUS_SUCCESS };
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_END, (char*)&endP, sizeof(endP));
+                            fileIdx++;
                         }
 
-                        if (isDir || items.size() > 1) {
+                        if (isBatch && !hadError && !g_fileTransferCancel && g_isConnected) {
                             g_controlServer.SendPacket(Protocol::MSG_FILE_BATCH_END, nullptr, 0);
                         }
                     });
@@ -445,36 +509,67 @@ namespace {
             case Protocol::MSG_FILE_CANCEL: {
                 g_fileTransferCancel = true;
                 g_clientUploadWorker.AbortWrite();
+                g_uploadFileOpen = false;
+                g_uploadInBatch = false;
+                g_uploadRejected = false;
+                g_uploadTargetDir.clear();
+                break;
+            }
+
+            case Protocol::MSG_FILE_UPLOAD_REQ: {
+                g_uploadTargetDir.clear();
+                g_uploadRejected = false;
+                g_fileTransferCancel = false;
+                if (payload && size > 0) {
+                    std::string targetDir(payload, size);
+                    try {
+                        std::filesystem::path tp = std::filesystem::u8path(targetDir);
+                        std::error_code ec;
+                        if (std::filesystem::exists(tp, ec) && std::filesystem::is_directory(tp, ec)) {
+                            std::filesystem::path canon = std::filesystem::weakly_canonical(tp, ec);
+                            g_uploadTargetDir = (ec ? tp : canon).u8string();
+                        } else {
+                            g_uploadRejected = true;
+                            std::string err = "ERROR: Thu muc dich khong ton tai tren may khach: " + targetDir;
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                        }
+                    } catch (...) {
+                        g_uploadRejected = true;
+                        std::string err = "ERROR: Thu muc dich khong hop le: " + targetDir;
+                        g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                    }
+                }
                 break;
             }
 
             case Protocol::MSG_FILE_BATCH_START: {
                 if (payload && size >= sizeof(Protocol::FileBatchStartPayload)) {
-                    Protocol::FileBatchStartPayload batch;
-                    memcpy(&batch, payload, sizeof(batch));
-                    batch.rootName[sizeof(batch.rootName) - 1] = '\0';
-                    if (batch.rootName[0] && PathSanitizer::IsSafeRelativePath(batch.rootName)) {
-                        g_uploadTargetDir = batch.rootName;
-                    } else {
-                        g_uploadTargetDir = "uploads";
-                    }
+                    g_uploadInBatch = true;
                     g_fileTransferCancel = false;
+                    if (!g_uploadRejected && g_uploadTargetDir.empty()) {
+                        g_uploadTargetDir = GetDefaultClientUploadDir();
+                    }
                 }
                 break;
             }
 
             case Protocol::MSG_FILE_BATCH_END: {
-                g_uploadTargetDir = "";
+                g_uploadInBatch = false;
+                g_uploadFileOpen = false;
+                g_uploadRejected = false;
+                g_uploadTargetDir.clear();
                 break;
             }
 
             case Protocol::MSG_FILE_INFO: {
+                g_uploadFileOpen = false;
+                if (g_uploadRejected) break;
                 if (payload && size >= sizeof(Protocol::FileHeaderPayload)) {
                     Protocol::FileHeaderPayload hdr;
                     memcpy(&hdr, payload, sizeof(hdr));
                     hdr.relativePath[sizeof(hdr.relativePath) - 1] = '\0';
 
-                    std::string safeBaseDir = g_uploadTargetDir.empty() ? "uploads" : g_uploadTargetDir;
+                    std::string safeBaseDir = g_uploadTargetDir.empty() ? GetDefaultClientUploadDir() : g_uploadTargetDir;
                     std::string safePath;
                     if (!PathSanitizer::ResolveSafePath(safeBaseDir, hdr.relativePath, safePath)) {
                         std::string err = "ERROR: Phat hien Path Traversal hoac duong dan khong hop le: " + std::string(hdr.relativePath);
@@ -484,20 +579,36 @@ namespace {
 
                     if (hdr.isDirectory) {
                         try {
-                            std::filesystem::create_directories(std::filesystem::u8path(safePath));
-                        } catch (...) {}
+                            std::error_code ec;
+                            std::filesystem::create_directories(std::filesystem::u8path(safePath), ec);
+                            if (ec) {
+                                std::string err = "ERROR: Khong the tao thu muc (co the thieu quyen ghi): " + safePath;
+                                g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                            }
+                        } catch (...) {
+                            std::string err = "ERROR: Khong the tao thu muc: " + safePath;
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                        }
                     } else {
-                        g_clientUploadWorker.OpenFileForWrite(safePath, hdr.fileSize, hdr.expectedCrc32);
+                        g_uploadFileOpen = g_clientUploadWorker.OpenFileForWrite(safePath, hdr.fileSize, hdr.expectedCrc32);
+                        if (!g_uploadFileOpen) {
+                            std::string err = "ERROR: Khong the tao/ghi tep (co the thieu quyen hoac tep dang mo): " + safePath;
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                        }
                     }
                 } else if (payload && size >= sizeof(Protocol::FileInfoPayload)) {
                     Protocol::FileInfoPayload info;
                     memcpy(&info, payload, sizeof(info));
                     info.fileName[sizeof(info.fileName) - 1] = '\0';
-                    std::string safeBaseDir = g_uploadTargetDir.empty() ? "uploads" : g_uploadTargetDir;
+                    std::string safeBaseDir = g_uploadTargetDir.empty() ? GetDefaultClientUploadDir() : g_uploadTargetDir;
                     std::string safeFileName = PathSanitizer::SanitizeFileName(info.fileName);
                     std::string safePath;
                     if (PathSanitizer::ResolveSafePath(safeBaseDir, safeFileName, safePath)) {
-                        g_clientUploadWorker.OpenFileForWrite(safePath, info.fileSize, 0);
+                        g_uploadFileOpen = g_clientUploadWorker.OpenFileForWrite(safePath, info.fileSize, 0);
+                        if (!g_uploadFileOpen) {
+                            std::string err = "ERROR: Khong the tao/ghi tep (co the thieu quyen hoac tep dang mo): " + safePath;
+                            g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                        }
                     } else {
                         std::string err = "ERROR: Ten file khong hop le!";
                         g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
@@ -507,7 +618,7 @@ namespace {
             }
 
             case Protocol::MSG_FILE_CHUNK: {
-                if (payload && size > 0) {
+                if (g_uploadFileOpen && !g_uploadRejected && payload && size > 0) {
                     if (size > sizeof(Protocol::FileChunkHeader)) {
                         const Protocol::FileChunkHeader* chk = (const Protocol::FileChunkHeader*)payload;
                         if (chk->dataLength + sizeof(Protocol::FileChunkHeader) == size) {
@@ -521,16 +632,39 @@ namespace {
             }
 
             case Protocol::MSG_FILE_END: {
-                bool crcMatch = false;
-                bool ok = g_clientUploadWorker.FinalizeWrite(&crcMatch);
+                bool isCancel = false;
                 if (payload && size >= sizeof(Protocol::FileEndPayload)) {
                     const Protocol::FileEndPayload* endP = (const Protocol::FileEndPayload*)payload;
-                    if (endP->status == Protocol::FILE_STATUS_CANCEL) {
-                        g_clientUploadWorker.AbortWrite();
-                    }
+                    isCancel = (endP->status == Protocol::FILE_STATUS_CANCEL);
                 }
-                if (!ok && !crcMatch) {
+                if (isCancel) {
+                    g_clientUploadWorker.AbortWrite();
+                    g_uploadFileOpen = false;
+                    if (!g_uploadInBatch) {
+                        g_uploadTargetDir.clear();
+                        g_uploadRejected = false;
+                    }
+                    break;
+                }
+                if (!g_uploadFileOpen) {
+                    if (!g_uploadInBatch) {
+                        g_uploadTargetDir.clear();
+                        g_uploadRejected = false;
+                    }
+                    break;
+                }
+                bool crcMatch = false;
+                bool ok = g_clientUploadWorker.FinalizeWrite(&crcMatch);
+                g_uploadFileOpen = false;
+                if (!g_uploadInBatch) {
+                    g_uploadTargetDir.clear();
+                    g_uploadRejected = false;
+                }
+                if (!crcMatch) {
                     std::string err = "ERROR: CRC32 mismatch on received file!";
+                    g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
+                } else if (!ok) {
+                    std::string err = "ERROR: Khong the luu hoan tat tep dich (co the tep dang mo hoac thieu quyen)!";
                     g_controlServer.SendPacket(Protocol::MSG_FILE_ERROR, err.c_str(), (int)err.size());
                 }
                 break;
@@ -705,6 +839,11 @@ namespace SessionManager {
 
             if (rxThread.joinable()) rxThread.join();
             if (g_downloadThread.joinable()) g_downloadThread.join();
+            g_clientUploadWorker.AbortWrite();
+            g_uploadFileOpen = false;
+            g_uploadInBatch = false;
+            g_uploadRejected = false;
+            g_uploadTargetDir.clear();
         }
 
         SessionManager::RevokeAuthorizedPeer();
