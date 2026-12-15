@@ -1,4 +1,5 @@
 #include "UiIcons.h"
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -2215,11 +2216,33 @@ namespace UiIcons {
                 if (hdc) {
                     RECT rc;
                     GetClientRect(hWnd, &rc);
+                    RECT fmtRc = {};
+                    SendMessageW(hWnd, EM_GETRECT, 0, (LPARAM)&fmtRc);
+                    LONG leftMargin = (LONG)LOWORD(SendMessageW(hWnd, EM_GETMARGINS, 0, 0));
+                    LONG baseLeft = rc.left;
+                    if (fmtRc.left > baseLeft) baseLeft = fmtRc.left;
+                    if (leftMargin > baseLeft) baseLeft = leftMargin;
+                    int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
+                    if (dpi <= 0) dpi = 96;
+                    float scale = (float)dpi / 96.0f;
+                    LONG caretGap = (LONG)std::round(5.0f * scale);
+                    bool focused = (GetFocus() == hWnd);
+                    rc.left = baseLeft + caretGap;
+                    if (focused) {
+                        POINT caretPt = {};
+                        LONG maxCaretX = baseLeft + (LONG)std::round(8.0f * scale);
+                        if (GetCaretPos(&caretPt) && caretPt.x >= 0 && caretPt.x <= maxCaretX) {
+                            LONG minAfterCaret = caretPt.x + caretGap;
+                            if (minAfterCaret > rc.left) rc.left = minAfterCaret;
+                        }
+                        HideCaret(hWnd);
+                    }
                     HGDIOBJ oldF = font ? SelectObject(hdc, font) : NULL;
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, RGB(148, 163, 184));
                     DrawTextW(hdc, placeholder, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     if (oldF) SelectObject(hdc, oldF);
+                    if (focused) ShowCaret(hWnd);
                     ReleaseDC(hWnd, hdc);
                 }
             }

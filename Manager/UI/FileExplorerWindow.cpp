@@ -60,6 +60,7 @@ namespace {
     WNDPROC g_oldHeaderProc = NULL;
     HWND g_hHoveredBtn = NULL;
     RECT g_addrBoxRc = {};
+    int g_navSepX = 0;
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
 
@@ -708,7 +709,7 @@ namespace {
                     g_oldHeaderProc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC, (LONG_PTR)HeaderSubclassProc);
                 }
 
-                LVCOLUMNW lvc = { LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM, LVCFMT_LEFT, (int)(340 * scale), (LPWSTR)L"Tên thư mục / tập tin", 0, 0 };
+                LVCOLUMNW lvc = { LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM, LVCFMT_LEFT, (int)(340 * scale), (LPWSTR)L"", 0, 0 };
                 SendMessageW(g_hFileList, LVM_INSERTCOLUMNW, 0, (LPARAM)&lvc);
                 lvc.cx = (int)(120 * scale); lvc.pszText = (LPWSTR)L"Phân loại"; SendMessageW(g_hFileList, LVM_INSERTCOLUMNW, 1, (LPARAM)&lvc);
                 lvc.cx = (int)(130 * scale); lvc.fmt = LVCFMT_RIGHT; lvc.pszText = (LPWSTR)L"Kích thước"; SendMessageW(g_hFileList, LVM_INSERTCOLUMNW, 2, (LPARAM)&lvc);
@@ -743,6 +744,15 @@ namespace {
                 GetClientRect(hwnd, &r);
                 if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
                 FillRect(hdc, &r, g_hBgBrush);
+
+                if (g_navSepX > 0) {
+                    int navY = (int)std::round(16.0f * scale);
+                    int btnH = (int)std::round(32.0f * scale);
+                    int sepInset = (int)std::round(6.0f * scale);
+                    Gdiplus::Graphics gSep(hdc);
+                    Gdiplus::Pen sepPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
+                    gSep.DrawLine(&sepPen, (float)g_navSepX, (float)(navY + sepInset), (float)g_navSepX, (float)(navY + btnH - sepInset));
+                }
 
                 if (g_addrBoxRc.right > g_addrBoxRc.left && g_addrBoxRc.bottom > g_addrBoxRc.top) {
                     Gdiplus::Graphics g(hdc);
@@ -889,7 +899,7 @@ namespace {
             case WM_GETMINMAXINFO: {
                 MINMAXINFO* pMMI = (MINMAXINFO*)lp;
                 float s = GetDpiScale(hwnd);
-                pMMI->ptMinTrackSize.x = (LONG)std::round(820.0f * s);
+                pMMI->ptMinTrackSize.x = (LONG)std::round(880.0f * s);
                 pMMI->ptMinTrackSize.y = (LONG)std::round(560.0f * s);
                 return 0;
             }
@@ -905,33 +915,38 @@ namespace {
                 int btnRootW = (int)std::round(86.0f * scale);
                 int btnUpW = (int)std::round(98.0f * scale);
                 int btnRefW = (int)std::round(104.0f * scale);
-
-                MoveWindow(g_hBtnRoot, pad, navY, btnRootW, btnH, TRUE);
-                MoveWindow(g_hBtnUp, pad + btnRootW + gap, navY, btnUpW, btnH, TRUE);
-                MoveWindow(g_hBtnRefresh, pad + btnRootW + gap + btnUpW + gap, navY, btnRefW, btnH, TRUE);
-
-                int addrLeft = pad + btnRootW + gap + btnUpW + gap + btnRefW + gap;
-                int addrW = w - pad - addrLeft;
-                if (addrW < 100) addrW = 100;
-                g_addrBoxRc = { addrLeft, navY, addrLeft + addrW, navY + btnH };
-                int editH = (int)std::round(19.0f * scale);
-                int editY = navY + (btnH - editH) / 2;
-                int editInset = (int)std::round(32.0f * scale);
-                MoveWindow(g_hAddressEdit, addrLeft + editInset, editY, (addrW > editInset + 10) ? (addrW - editInset - (int)std::round(10.0f * scale)) : 60, editH, TRUE);
-
-                int actY = navY + btnH + gap;
-                int btnDlW = (int)std::round(104.0f * scale);
-                int btnUpFileW = (int)std::round(132.0f * scale);
-                int btnUpDirW = (int)std::round(158.0f * scale);
-                int btnCancelW = (int)std::round(88.0f * scale);
+                int sepGap = (int)std::round(16.0f * scale);
+                int btnDlW = (int)std::round(100.0f * scale);
+                int btnUpFileW = (int)std::round(126.0f * scale);
+                int btnUpDirW = (int)std::round(152.0f * scale);
+                int btnCancelW = (int)std::round(84.0f * scale);
 
                 int curX = pad;
-                MoveWindow(g_hBtnDownload, curX, actY, btnDlW, btnH, TRUE);
+                MoveWindow(g_hBtnRoot, curX, navY, btnRootW, btnH, TRUE);
+                curX += btnRootW + gap;
+                MoveWindow(g_hBtnUp, curX, navY, btnUpW, btnH, TRUE);
+                curX += btnUpW + gap;
+                MoveWindow(g_hBtnRefresh, curX, navY, btnRefW, btnH, TRUE);
+                curX += btnRefW;
+
+                g_navSepX = curX + sepGap / 2;
+                curX += sepGap;
+
+                MoveWindow(g_hBtnDownload, curX, navY, btnDlW, btnH, TRUE);
                 curX += btnDlW + gap;
-                MoveWindow(g_hBtnUploadFile, curX, actY, btnUpFileW, btnH, TRUE);
+                MoveWindow(g_hBtnUploadFile, curX, navY, btnUpFileW, btnH, TRUE);
                 curX += btnUpFileW + gap;
-                MoveWindow(g_hBtnUploadDir, curX, actY, btnUpDirW, btnH, TRUE);
-                MoveWindow(g_hBtnCancel, w - pad - btnCancelW, actY, btnCancelW, btnH, TRUE);
+                MoveWindow(g_hBtnUploadDir, curX, navY, btnUpDirW, btnH, TRUE);
+                MoveWindow(g_hBtnCancel, w - pad - btnCancelW, navY, btnCancelW, btnH, TRUE);
+
+                int addrY = navY + btnH + gap;
+                int addrW = w - pad * 2;
+                if (addrW < 100) addrW = 100;
+                g_addrBoxRc = { pad, addrY, pad + addrW, addrY + btnH };
+                int editH = (int)std::round(19.0f * scale);
+                int editY = addrY + (btnH - editH) / 2;
+                int editInset = (int)std::round(32.0f * scale);
+                MoveWindow(g_hAddressEdit, pad + editInset, editY, (addrW > editInset + 10) ? (addrW - editInset - (int)std::round(10.0f * scale)) : 60, editH, TRUE);
 
                 int progressH = (int)std::round(8.0f * scale);
                 int statusH = (int)std::round(24.0f * scale);
@@ -940,7 +955,7 @@ namespace {
                 MoveWindow(g_hProgressBar, pad, bottomY, w - pad * 2, progressH, TRUE);
                 MoveWindow(g_hStatusLabel, pad, bottomY + progressH + (int)std::round(4.0f * scale), w - pad * 2, statusH, TRUE);
 
-                int listY = actY + btnH + (int)std::round(10.0f * scale);
+                int listY = addrY + btnH + (int)std::round(10.0f * scale);
                 int listH = bottomY - listY - gap;
                 if (listH < 60) listH = 60;
                 MoveWindow(g_hFileList, pad, listY, w - pad * 2, listH, TRUE);
@@ -1352,7 +1367,7 @@ namespace FileExplorerWindow {
                 scale = (float)GetDeviceCaps(screenDc, LOGPIXELSY) / 96.0f;
                 ReleaseDC(NULL, screenDc);
             }
-            int winW = (int)std::round(860.0f * scale);
+            int winW = (int)std::round(900.0f * scale);
             int winH = (int)std::round(640.0f * scale);
 
             int scrW = GetSystemMetrics(SM_CXSCREEN);

@@ -73,6 +73,7 @@ namespace {
     constexpr UINT_PTR TIMER_FPS_ID = 1;
     constexpr UINT_PTR TIMER_BTN_FLASH_ID = 2;
     constexpr UINT_PTR TIMER_AUDIO_FLASH_ID = 1;
+    constexpr UINT_PTR TIMER_AUDIO_REPEAT_ID = 2;
 
     enum ToolbarButtonId {
         BTN_NONE = 0,
@@ -108,6 +109,7 @@ namespace {
     AudioPopupItem g_audioPressedItem = AUDIO_NONE;
     AudioPopupItem g_audioFlashItem = AUDIO_NONE;
     uint64_t g_audioPopupHiddenMs = 0;
+    uint64_t g_audioHoldStartMs = 0;
     bool g_audioSuppressToggle = false;
 
     bool g_isFullscreen = false;
@@ -428,12 +430,30 @@ namespace {
         return HitTestToolbar(g_hwnd, pt.x, pt.y, r.right, tbH) == BTN_MUTE;
     }
 
+    bool StepAudioVolume(int delta) {
+        int cur = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
+        int next = std::clamp(cur + delta, 0, 300);
+        if (next == cur) return false;
+        AudioPlayer::SetVolume((float)next / 100.0f);
+        return true;
+    }
+
+    UINT GetAudioRepeatIntervalMs(uint64_t elapsedMs) {
+        if (elapsedMs < 700) return 130;
+        if (elapsedMs < 1200) return 75;
+        if (elapsedMs < 1800) return 42;
+        if (elapsedMs < 2400) return 24;
+        return 15;
+    }
+
     void HideAudioPopup() {
         if (g_hAudioPopup && IsWindow(g_hAudioPopup)) {
             KillTimer(g_hAudioPopup, TIMER_AUDIO_FLASH_ID);
+            KillTimer(g_hAudioPopup, TIMER_AUDIO_REPEAT_ID);
             bool wasVisible = IsWindowVisible(g_hAudioPopup) != FALSE;
             g_audioPressedItem = AUDIO_NONE;
             g_audioFlashItem = AUDIO_NONE;
+            g_audioHoldStartMs = 0;
             ShowWindow(g_hAudioPopup, SW_HIDE);
             if (wasVisible) {
                 if (IsCursorOverAudioButton()) {
@@ -449,11 +469,13 @@ namespace {
     void DestroyAudioPopup() {
         if (g_hAudioPopup && IsWindow(g_hAudioPopup)) {
             KillTimer(g_hAudioPopup, TIMER_AUDIO_FLASH_ID);
+            KillTimer(g_hAudioPopup, TIMER_AUDIO_REPEAT_ID);
             DestroyWindow(g_hAudioPopup);
         }
         g_hAudioPopup = NULL;
         g_audioPressedItem = AUDIO_NONE;
         g_audioFlashItem = AUDIO_NONE;
+        g_audioHoldStartMs = 0;
     }
 
     void RefreshAudioPopup() {
@@ -488,7 +510,7 @@ namespace {
         bool isMuted = AudioPlayer::IsMuted();
         int volPercent = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
         if (volPercent < 0) volPercent = 0;
-        if (volPercent > 100) volPercent = 100;
+        if (volPercent > 300) volPercent = 300;
 
         float pad = 12.0f * scale;
         float innerW = 190.0f * scale;
@@ -630,6 +652,28 @@ namespace {
                     UpdateWindow(hwnd);
                     return 0;
                 }
+                if (wp == TIMER_AUDIO_REPEAT_ID) {
+                    if (g_audioPressedItem != AUDIO_VOL_UP && g_audioPressedItem != AUDIO_VOL_DOWN) {
+                        KillTimer(hwnd, TIMER_AUDIO_REPEAT_ID);
+                        g_audioHoldStartMs = 0;
+                        return 0;
+                    }
+                    POINT pt = {};
+                    GetCursorPos(&pt);
+                    ScreenToClient(hwnd, &pt);
+                    if (HitTestAudioPopup(hwnd, pt.x, pt.y) == g_audioPressedItem) {
+                        int delta = (g_audioPressedItem == AUDIO_VOL_UP) ? 1 : -1;
+                        if (!StepAudioVolume(delta)) {
+                            KillTimer(hwnd, TIMER_AUDIO_REPEAT_ID);
+                            return 0;
+                        }
+                        InvalidateRect(hwnd, NULL, FALSE);
+                        UpdateWindow(hwnd);
+                    }
+                    uint64_t elapsed = (g_audioHoldStartMs > 0) ? (GetTickCount64() - g_audioHoldStartMs) : 0;
+                    SetTimer(hwnd, TIMER_AUDIO_REPEAT_ID, GetAudioRepeatIntervalMs(elapsed), NULL);
+                    return 0;
+                }
                 break;
             }
 
@@ -638,8 +682,19 @@ namespace {
                 int y = (short)HIWORD(lp);
                 AudioPopupItem hit = HitTestAudioPopup(hwnd, x, y);
                 if (hit != AUDIO_NONE) {
+                    KillTimer(hwnd, TIMER_AUDIO_FLASH_ID);
+                    KillTimer(hwnd, TIMER_AUDIO_REPEAT_ID);
+                    g_audioFlashItem = AUDIO_NONE;
+                    g_audioHoldStartMs = 0;
                     g_audioPressedItem = hit;
                     SetCapture(hwnd);
+                    if (hit == AUDIO_VOL_UP || hit == AUDIO_VOL_DOWN) {
+                        int delta = (hit == AUDIO_VOL_UP) ? 1 : -1;
+                        if (StepAudioVolume(delta)) {
+                            g_audioHoldStartMs = GetTickCount64();
+                            SetTimer(hwnd, TIMER_AUDIO_REPEAT_ID, 360, NULL);
+                        }
+                    }
                     InvalidateRect(hwnd, NULL, FALSE);
                     UpdateWindow(hwnd);
                 }
@@ -647,6 +702,8 @@ namespace {
             }
 
             case WM_CAPTURECHANGED: {
+                KillTimer(hwnd, TIMER_AUDIO_REPEAT_ID);
+                g_audioHoldStartMs = 0;
                 if (g_audioPressedItem != AUDIO_NONE) {
                     g_audioPressedItem = AUDIO_NONE;
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -658,6 +715,8 @@ namespace {
             case WM_LBUTTONUP: {
                 int x = (short)LOWORD(lp);
                 int y = (short)HIWORD(lp);
+                KillTimer(hwnd, TIMER_AUDIO_REPEAT_ID);
+                g_audioHoldStartMs = 0;
                 AudioPopupItem released = g_audioPressedItem;
                 g_audioPressedItem = AUDIO_NONE;
                 if (GetCapture() == hwnd) ReleaseCapture();
@@ -666,11 +725,7 @@ namespace {
                     if (hit == released) {
                         g_audioFlashItem = hit;
                         SetTimer(hwnd, TIMER_AUDIO_FLASH_ID, 140, NULL);
-                        if (hit == AUDIO_VOL_UP) {
-                            AudioPlayer::IncreaseVolume();
-                        } else if (hit == AUDIO_VOL_DOWN) {
-                            AudioPlayer::DecreaseVolume();
-                        } else if (hit == AUDIO_MUTE) {
+                        if (hit == AUDIO_MUTE) {
                             AudioPlayer::ToggleMute();
                             InvalidateToolbar();
                         }
