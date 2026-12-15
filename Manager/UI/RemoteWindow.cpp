@@ -646,13 +646,24 @@ namespace {
                 return 0;
             }
 
+            case WM_CAPTURECHANGED: {
+                if (g_audioPressedItem != AUDIO_NONE) {
+                    g_audioPressedItem = AUDIO_NONE;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
+
             case WM_LBUTTONUP: {
                 int x = (short)LOWORD(lp);
                 int y = (short)HIWORD(lp);
+                AudioPopupItem released = g_audioPressedItem;
+                g_audioPressedItem = AUDIO_NONE;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                if (g_audioPressedItem != AUDIO_NONE) {
+                if (released != AUDIO_NONE) {
                     AudioPopupItem hit = HitTestAudioPopup(hwnd, x, y);
-                    if (hit == g_audioPressedItem) {
+                    if (hit == released) {
                         g_audioFlashItem = hit;
                         SetTimer(hwnd, TIMER_AUDIO_FLASH_ID, 140, NULL);
                         if (hit == AUDIO_VOL_UP) {
@@ -664,7 +675,6 @@ namespace {
                             InvalidateToolbar();
                         }
                     }
-                    g_audioPressedItem = AUDIO_NONE;
                     InvalidateRect(hwnd, NULL, FALSE);
                     UpdateWindow(hwnd);
                 }
@@ -1074,7 +1084,7 @@ namespace {
 
             case WM_MOUSEMOVE: {
                 int mouseY = (short)HIWORD(lp);
-                if (mouseY < tbHeight) {
+                if (mouseY < tbHeight || g_pressedBtn != BTN_NONE) {
                     return 0;
                 }
                 DispatchVideoMouse(hwnd, msg, wp, lp, Protocol::MOUSE_ACTION_MOVE, Protocol::BUTTON_NONE);
@@ -1129,12 +1139,12 @@ namespace {
                 int mouseY = (short)HIWORD(lp);
 
                 if (g_pressedBtn != BTN_NONE) {
+                    ToolbarButtonId released = g_pressedBtn;
+                    g_pressedBtn = BTN_NONE;
                     if (GetCapture() == hwnd) ReleaseCapture();
                     RECT r;
                     GetClientRect(hwnd, &r);
                     ToolbarButtonId hit = HitTestToolbar(hwnd, mouseX, mouseY, r.right, tbHeight);
-                    ToolbarButtonId released = g_pressedBtn;
-                    g_pressedBtn = BTN_NONE;
                     if (hit == released) {
                         g_flashBtn = hit;
                         SetTimer(hwnd, TIMER_BTN_FLASH_ID, 140, NULL);
