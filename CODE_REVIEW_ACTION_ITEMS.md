@@ -7,7 +7,7 @@ Trạng thái tổng thể: **ĐẠT QUALITY GATE TOÀN DIỆN (100% Hoàn thàn
 ## Critical
 
 ### CR-1: Bắt buộc xác thực cho cổng RFB 5900
-
+ 
 **Vấn đề**
 
 - `RfbServerSession.cpp` chỉ hỗ trợ `SECURITY_NONE`.
