@@ -20,11 +20,12 @@ Thumbs.db
 *.png
 *.jpg
 
+*.docx
+
 .vscode/
 Instruction.txt
 
 graphify-out/
-
-tests/
-graphify-out/
 teamwork/
+tests/*.exe
+tests/test_summary.json

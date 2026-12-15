@@ -19,9 +19,11 @@ namespace {
     unsigned long g_jpegBufSize = 0;
 
     // ==========================================
-    // ĐO TỐC ĐỘ MẠNG THỜI GIAN THỰC & PROGRESSIVE REFINEMENT
+    // CỐ ĐỊNH CHẤT LƯỢNG MỨC VỪA PHẢI (BALANCED) & TIẾT KIỆM BĂNG THÔNG
     // ==========================================
-    std::atomic<double> g_avgSendTimeMs(2.0); // Giả định ban đầu mạng rất tốt (<4ms)
+    std::atomic<uint8_t> g_qualityPreset(Protocol::QUALITY_BALANCED);
+    std::atomic<uint8_t> g_targetFps(30);
+    std::atomic<bool> g_forceFullFrame(false);
     bool g_needsRefinement = false;
     std::chrono::steady_clock::time_point g_lastMotionTime = std::chrono::steady_clock::now();
 
@@ -30,44 +32,24 @@ namespace {
         int subsamp;
     };
 
-    // Tự động nâng sàn chất lượng nếu mạng mạnh và phân cấp chất lượng theo diện tích thay đổi
+    // Mức nén chuẩn cân bằng tối ưu: Chất lượng 65, lấy mẫu màu TJSAMP_420 (YUV 4:2:0)
+    // Giữ hình ảnh và văn bản rõ nét, đồng thời tiết kiệm tối đa băng thông mạng (~1.5-2.5 Mbps ở 30 FPS)
     CompressionConfig GetCompressionConfig(int changedArea, int totalPixels) {
-        double sendMs = g_avgSendTimeMs.load(std::memory_order_relaxed);
-        bool fastNetwork = (sendMs < 4.0);
-        bool slowNetwork = (sendMs > 12.0);
-
-        double ratio = (double)changedArea / (double)(totalPixels > 0 ? totalPixels : 1);
-
-        if (ratio >= 0.50) {
-            // Thay đổi diện rộng / Game 3D toàn cảnh / Video toàn màn hình
-            // Giới hạn băng thông trong khoảng 20 - 25 Mbps (mỗi frame ~50-65KB ở 1080p)
-            int q = slowNetwork ? 45 : (fastNetwork ? 52 : 48);
-            return { q, TJSAMP_420 };
-        } else if (ratio >= 0.25) {
-            // Vùng 3D của game có HUD/minimap cố định (thường chiếm 25% - 50% diện tích)
-            // Giới hạn băng thông ổn định dưới 20 - 25 Mbps
-            int q = slowNetwork ? 48 : (fastNetwork ? 56 : 52);
-            return { q, TJSAMP_420 };
-        } else if (ratio >= 0.10) {
-            // Thay đổi trung bình (kéo cửa sổ, cuộn văn bản)
-            int q = slowNetwork ? 65 : (fastNetwork ? 76 : 70);
-            return { q, TJSAMP_420 };
-        } else if (ratio >= 0.03) {
-            // Thay đổi nhỏ (gõ văn bản, mở menu xổ xuống)
-            int q = slowNetwork ? 78 : (fastNetwork ? 86 : 82);
-            return { q, TJSAMP_420 };
-        } else {
-            // Thay đổi rất nhỏ (con trỏ chuột, 1 dòng chữ, icon)
-            // TJSAMP_420 với Q82 chỉ mất ~1.5ms để nén, đảm bảo duy trì 60 FPS mượt mà tuyệt đối khi chuột di chuyển!
-            // Khi dừng di chuyển 150ms, tính năng Progressive Refinement sẽ tự động gửi khung TJSAMP_420 Q80 sắc nét tối ưu!
-            int q = slowNetwork ? 75 : 82;
-            return { q, TJSAMP_420 };
+        uint8_t preset = g_qualityPreset.load(std::memory_order_acquire);
+        switch (preset) {
+            case Protocol::QUALITY_LOW:
+                return { 50, TJSAMP_420 };
+            case Protocol::QUALITY_HIGH:
+                return { 80, TJSAMP_420 };
+            case Protocol::QUALITY_BALANCED:
+            case Protocol::QUALITY_AUTO:
+            default:
+                return { 65, TJSAMP_420 };
         }
     }
 
-    // Nén khung hoàn thiện toàn màn hình (Progressive Refinement) sắc nét tối ưu với TJSAMP_420 Q80
-    // Thay vì gửi khung 1MB (TJSAMP_444 Q94) làm nghẽn socket và sụt FPS <10 khi đổi tab hoặc có thông báo,
-    // nén Q80 4:2:0 chỉ tốn ~4-5ms CPU và sinh ra gói chỉ ~80-120KB, truyền qua mạng chỉ mất 15-20ms.
+    // Nén khung hoàn thiện toàn màn hình (Progressive Refinement) sắc nét tối ưu khi dừng chuyển động
+    // Chỉ kích hoạt 1 lần duy nhất khi người dùng dừng tay 150ms để chữ không bị mờ
     bool EncodeRefinementFrame(const uint32_t* pixels, int width, int height,
                                std::vector<char>& outBuffer,
                                int& outX, int& outY, int& outWidth, int& outHeight) {
@@ -87,8 +69,8 @@ namespace {
             TJPF_BGRX,
             &g_jpegBuf,
             &g_jpegBufSize,
-            TJSAMP_420, // 4:2:0 tối ưu dung lượng và tốc độ
-            80,         // Chất lượng sắc nét 80% (chỉ ~80-120KB thay vì 1MB)
+            TJSAMP_420,
+            70, // Mức tinh chỉnh hình ảnh rõ nét vừa phải khi màn hình dừng
             TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE
         );
 
@@ -102,6 +84,11 @@ namespace {
         std::memcpy(outBuffer.data() + sizeof(delta), g_jpegBuf, g_jpegBufSize);
         return true;
     }
+
+    // Forward declarations for fallback engine
+    bool InitGdi();
+    void CleanupGdi();
+    bool CaptureGdiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight);
 
     // ==========================================
     // 1. DIRECTX 11 DESKTOP DUPLICATION (GPU)
@@ -176,17 +163,26 @@ namespace {
         // 2. Lấy DXGI Output 1 (Màn hình chính)
         IDXGIDevice* dxgiDevice = nullptr;
         hr = g_d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
-        if (FAILED(hr) || !dxgiDevice) return false;
+        if (FAILED(hr) || !dxgiDevice) {
+            CleanupDxgi();
+            return false;
+        }
 
         IDXGIAdapter* dxgiAdapter = nullptr;
         hr = dxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&dxgiAdapter);
         dxgiDevice->Release();
-        if (FAILED(hr) || !dxgiAdapter) return false;
+        if (FAILED(hr) || !dxgiAdapter) {
+            CleanupDxgi();
+            return false;
+        }
 
         IDXGIOutput* dxgiOutput = nullptr;
         hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
         dxgiAdapter->Release();
-        if (FAILED(hr) || !dxgiOutput) return false;
+        if (FAILED(hr) || !dxgiOutput) {
+            CleanupDxgi();
+            return false;
+        }
 
         DXGI_OUTPUT_DESC outputDesc;
         dxgiOutput->GetDesc(&outputDesc);
@@ -196,7 +192,10 @@ namespace {
         IDXGIOutput1* dxgiOutput1 = nullptr;
         hr = dxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&dxgiOutput1);
         dxgiOutput->Release();
-        if (FAILED(hr) || !dxgiOutput1) return false;
+        if (FAILED(hr) || !dxgiOutput1) {
+            CleanupDxgi();
+            return false;
+        }
 
         // 3. Khởi tạo Desktop Duplication
         hr = dxgiOutput1->DuplicateOutput(g_d3dDevice, &g_dxgiDupl);
@@ -227,13 +226,61 @@ namespace {
         return true;
     }
 
+        bool GrabGdiInitialSnapshot(std::vector<uint32_t>& outPixels, int width, int height) {
+        if (width <= 0) width = GetSystemMetrics(SM_CXSCREEN);
+        if (height <= 0) height = GetSystemMetrics(SM_CYSCREEN);
+        if (width <= 0 || height <= 0) return false;
+        HDC hScreenDC = GetDC(NULL);
+        if (!hScreenDC) return false;
+
+        HDC hMemDC = CreateCompatibleDC(hScreenDC);
+        if (!hMemDC) {
+            ReleaseDC(NULL, hScreenDC);
+            return false;
+        }
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* dibBits = nullptr;
+        HBITMAP hBmp = CreateDIBSection(hMemDC, &bmi, DIB_RGB_COLORS, &dibBits, NULL, 0);
+        if (!hBmp || !dibBits) {
+            DeleteDC(hMemDC);
+            ReleaseDC(NULL, hScreenDC);
+            return false;
+        }
+
+        HGDIOBJ oldBmp = SelectObject(hMemDC, hBmp);
+        BitBlt(hMemDC, 0, 0, width, height, hScreenDC, 0, 0, SRCCOPY);
+
+        outPixels.resize(width * height);
+        std::memcpy(outPixels.data(), dibBits, width * height * sizeof(uint32_t));
+
+        SelectObject(hMemDC, oldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(hMemDC);
+        ReleaseDC(NULL, hScreenDC);
+        return true;
+    }
+
     bool CaptureDxgiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight) {
         if (!g_dxgiDupl || !g_stagingTexture || !g_tjCompressor) {
             // Thử tái khởi tạo DXGI định kỳ mỗi 500ms nếu trước đó bị mất quyền truy cập (UAC / Lock Screen)
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastDxgiRetryTime).count() >= 500) {
                 g_lastDxgiRetryTime = now;
-                InitDxgi();
+                if (!InitDxgi()) {
+                    InitGdi();
+                    return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                }
+            } else {
+                InitGdi();
+                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
             }
             return false;
         }
@@ -244,6 +291,23 @@ namespace {
         // Timeout 25ms: Đủ biên độ cho DWM bàn giao khung 60Hz mà không bị lỡ nhịp (tránh rớt khung hình xuống 30 FPS)
         HRESULT hr = g_dxgiDupl->AcquireNextFrame(25, &frameInfo, &desktopResource);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            // Khi vừa kết nối hoặc màn hình tĩnh tuyệt đối, chủ động chụp 1 frame ban đầu để Manager không bị trắng màn hình
+            if (g_dxgiPrevPixels.empty()) {
+                g_forceFullFrame.store(false, std::memory_order_relaxed);
+                if (GrabGdiInitialSnapshot(g_dxgiPrevPixels, g_dxgiWidth, g_dxgiHeight)) {
+                    g_needsRefinement = false;
+                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                }
+            }
+            if (g_forceFullFrame.exchange(false, std::memory_order_acq_rel)) {
+                if (!g_dxgiPrevPixels.empty()) {
+                    g_needsRefinement = false;
+                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                } else if (GrabGdiInitialSnapshot(g_dxgiPrevPixels, g_dxgiWidth, g_dxgiHeight)) {
+                    g_needsRefinement = false;
+                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                }
+            }
             if (g_needsRefinement && !g_dxgiPrevPixels.empty()) {
                 auto now = std::chrono::steady_clock::now();
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastMotionTime).count();
@@ -262,7 +326,8 @@ namespace {
             // Khi UAC xuất hiện, lock screen, Task Manager admin, hoặc thay đổi độ phân giải màn hình
             CleanupDxgi();
             g_lastDxgiRetryTime = std::chrono::steady_clock::now();
-            return false;
+            InitGdi();
+            return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
         }
 
         if (FAILED(hr) || !desktopResource) {
@@ -304,7 +369,8 @@ namespace {
         const uint32_t* curPixels = (const uint32_t*)mapped.pData;
         int rowPitchElements = mapped.RowPitch / sizeof(uint32_t);
 
-        if (g_dxgiPrevPixels.size() != (size_t)pixelsCount) {
+        bool forceFull = g_forceFullFrame.exchange(false, std::memory_order_acq_rel);
+        if (forceFull || g_dxgiPrevPixels.size() != (size_t)pixelsCount) {
             g_dxgiPrevPixels.clear();
             g_dxgiPrevPixels.resize(pixelsCount);
             for (int y = 0; y < g_dxgiHeight; ++y) {
@@ -432,6 +498,11 @@ namespace {
     }
 
     bool InitGdi() {
+        int curW = GetSystemMetrics(SM_CXSCREEN);
+        int curH = GetSystemMetrics(SM_CYSCREEN);
+        if (g_hCaptureDC && g_hDibBitmap && g_dibPixels && g_gdiWidth == curW && g_gdiHeight == curH) {
+            return true;
+        }
         CleanupGdi();
 
         HDESK hInputDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
@@ -487,7 +558,8 @@ namespace {
         int pixelsCount = g_gdiWidth * g_gdiHeight;
         int minX = g_gdiWidth, minY = g_gdiHeight, maxX = -1, maxY = -1;
 
-        if (g_gdiPrevPixels.empty()) {
+        bool forceFull = g_forceFullFrame.exchange(false, std::memory_order_acq_rel);
+        if (forceFull || g_gdiPrevPixels.empty()) {
             g_gdiPrevPixels.assign(g_dibPixels, g_dibPixels + pixelsCount);
             minX = 0; minY = 0;
             maxX = g_gdiWidth - 1; maxY = g_gdiHeight - 1;
@@ -575,7 +647,6 @@ namespace ScreenCapture {
     bool Initialize() {
         if (g_isInitialized) return true;
 
-        g_avgSendTimeMs.store(2.0, std::memory_order_relaxed);
         g_needsRefinement = false;
         g_lastMotionTime = std::chrono::steady_clock::now();
 
@@ -605,24 +676,22 @@ namespace ScreenCapture {
         if (!g_isInitialized) return false;
 
         if (g_useDxgi) {
-            return CaptureDxgiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            bool ok = CaptureDxgiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            if (!ok && !g_dxgiDupl) {
+                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            }
+            return ok;
         } else {
             return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
         }
     }
 
     void ReportSendTime(double sendTimeMs) {
-        if (sendTimeMs <= 0.0) return;
-        double current = g_avgSendTimeMs.load(std::memory_order_relaxed);
-        // Exponential Moving Average: 85% lịch sử + 15% mẫu đo mới
-        double updated = 0.85 * current + 0.15 * sendTimeMs;
-        g_avgSendTimeMs.store(updated, std::memory_order_relaxed);
+        // Dự trữ nếu sau này cần phân tích độ trễ
     }
 
     void ForceFullFrame() {
-        g_dxgiPrevPixels.clear();
-        g_gdiPrevPixels.clear();
-        g_needsRefinement = false;
+        g_forceFullFrame.store(true, std::memory_order_release);
     }
 
     void Cleanup() {
@@ -630,11 +699,8 @@ namespace ScreenCapture {
 
         g_needsRefinement = false;
 
-        if (g_useDxgi) {
-            CleanupDxgi();
-        } else {
-            CleanupGdi();
-        }
+        CleanupDxgi();
+        CleanupGdi();
 
         if (g_jpegBuf) {
             tjFree(g_jpegBuf);
@@ -648,5 +714,49 @@ namespace ScreenCapture {
         }
 
         g_isInitialized = false;
+    }
+
+    void SetVideoConfig(uint8_t /*qualityPreset*/, uint8_t /*targetFps*/) {
+        // Khóa cứng chất lượng BALANCED (65) và 30 FPS để giữ độ ổn định tối đa
+        g_qualityPreset.store(Protocol::QUALITY_BALANCED, std::memory_order_release);
+        g_targetFps.store(30, std::memory_order_release);
+    }
+
+    uint8_t GetQualityPreset() {
+        return Protocol::QUALITY_BALANCED;
+    }
+
+    uint8_t GetTargetFps() {
+        return 30;
+    }
+
+    const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight) {
+        if (g_useDxgi && !g_dxgiPrevPixels.empty()) {
+            outWidth = g_dxgiWidth;
+            outHeight = g_dxgiHeight;
+            return g_dxgiPrevPixels.data();
+        } else if (!g_gdiPrevPixels.empty()) {
+            outWidth = g_gdiWidth;
+            outHeight = g_gdiHeight;
+            return g_gdiPrevPixels.data();
+        } else if (g_dibPixels) {
+            outWidth = g_gdiWidth;
+            outHeight = g_gdiHeight;
+            return g_dibPixels;
+        } else {
+            // Snapshot fallback nếu chưa có khung hình nào trong bộ nhớ
+            outWidth = GetSystemMetrics(SM_CXSCREEN);
+            outHeight = GetSystemMetrics(SM_CYSCREEN);
+            if (outWidth > 0 && outHeight > 0) {
+                if (GrabGdiInitialSnapshot(g_dxgiPrevPixels, outWidth, outHeight)) {
+                    g_dxgiWidth = outWidth;
+                    g_dxgiHeight = outHeight;
+                    return g_dxgiPrevPixels.data();
+                }
+            }
+        }
+        outWidth = 0;
+        outHeight = 0;
+        return nullptr;
     }
 }
