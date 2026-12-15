@@ -53,13 +53,12 @@ namespace {
     HWND g_hBtnUploadFile = NULL;
     HWND g_hBtnUploadDir = NULL;
     HWND g_hBtnCancel = NULL;
-    HWND g_hAddressEdit = NULL;
     HWND g_hProgressBar = NULL;
     HWND g_hStatusLabel = NULL;
     HWND g_hHeader = NULL;
     WNDPROC g_oldHeaderProc = NULL;
     HWND g_hHoveredBtn = NULL;
-    RECT g_addrBoxRc = {};
+    RECT g_listBoxRc = {};
     int g_navSepX = 0;
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
@@ -185,6 +184,19 @@ namespace {
         if (uMsg == WM_NCPAINT) return 0;
         if (uMsg == WM_ERASEBKGND) return 1;
 
+        if (uMsg == HDM_LAYOUT) {
+            LRESULT res = CallWindowProcW(g_oldHeaderProc, hWnd, uMsg, wParam, lParam);
+            HDLAYOUT* pLayout = (HDLAYOUT*)lParam;
+            if (pLayout && pLayout->prc && pLayout->pwpos) {
+                float scale = GetDpiScale(g_hFileWnd ? g_hFileWnd : hWnd);
+                int hdrH = (int)std::round(34.0f * scale);
+                int top = pLayout->pwpos->y;
+                pLayout->pwpos->cy = hdrH;
+                pLayout->prc->top = top + hdrH;
+            }
+            return res;
+        }
+
         if (uMsg == WM_PAINT) {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hWnd, &ps);
@@ -193,6 +205,10 @@ namespace {
             GetClientRect(hWnd, &rc);
             int width = rc.right - rc.left;
             int height = rc.bottom - rc.top;
+            if (width <= 0 || height <= 0) {
+                EndPaint(hWnd, &ps);
+                return 0;
+            }
 
             HDC memDC = CreateCompatibleDC(hdc);
             HBITMAP memBmp = CreateCompatibleBitmap(hdc, width, height);
@@ -208,42 +224,64 @@ namespace {
                 g.FillRectangle(&headerBg, 0, 0, width, height);
 
                 Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
-                g.DrawLine(&borderPen, 0, 0, width, 0);
                 g.DrawLine(&borderPen, 0, height - 1, width, height - 1);
 
                 int itemCount = Header_GetItemCount(hWnd);
                 Gdiplus::FontFamily fontFamily(L"Segoe UI");
                 Gdiplus::Font fontHeader(&fontFamily, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush pathBrush(Gdiplus::Color(255, 30, 41, 59));
                 Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
 
                 for (int i = 0; i < itemCount; i++) {
                     RECT itemRc;
                     Header_GetItemRect(hWnd, i, &itemRc);
 
-                    wchar_t textBuf[128] = {0};
-                    HDITEMW hdi = {};
-                    hdi.mask = HDI_TEXT | HDI_FORMAT;
-                    hdi.pszText = textBuf;
-                    hdi.cchTextMax = 127;
-                    Header_GetItem(hWnd, i, &hdi);
+                    if (i == 0) {
+                        float itemH = (float)(itemRc.bottom - itemRc.top);
+                        float iconSz = 16.0f * scale;
+                        float iconX = (float)itemRc.left + 10.0f * scale;
+                        float iconY = (float)itemRc.top + (itemH - iconSz) / 2.0f;
+                        UiIcons::Draw(g, g_curPath.empty() ? UiIcons::ICON_DISK : UiIcons::ICON_FOLDER, iconX, iconY, iconSz, iconSz);
 
-                    Gdiplus::RectF textRect((float)itemRc.left + 10.0f * scale, (float)itemRc.top, (float)(itemRc.right - itemRc.left) - 20.0f * scale, (float)(itemRc.bottom - itemRc.top));
-                    Gdiplus::StringFormat sf;
-                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-                    if (hdi.fmt & HDF_RIGHT) {
-                        sf.SetAlignment(Gdiplus::StringAlignmentFar);
-                    } else if (hdi.fmt & HDF_CENTER) {
-                        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                        std::wstring addrText = g_curPath.empty() ? L"Danh sách ổ đĩa" : Utils::Utf8ToWide(g_curPath);
+                        Gdiplus::StringFormat sfPath;
+                        sfPath.SetAlignment(Gdiplus::StringAlignmentNear);
+                        sfPath.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        sfPath.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                        sfPath.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
+
+                        float textX = (float)itemRc.left + 34.0f * scale;
+                        float textW = (float)(itemRc.right - itemRc.left) - 44.0f * scale;
+                        if (textW > 1.0f) {
+                            Gdiplus::RectF pathRect(textX, (float)itemRc.top, textW, itemH);
+                            g.DrawString(addrText.c_str(), -1, &fontHeader, pathRect, &sfPath, &pathBrush);
+                        }
                     } else {
-                        sf.SetAlignment(Gdiplus::StringAlignmentNear);
-                    }
+                        wchar_t textBuf[128] = {0};
+                        HDITEMW hdi = {};
+                        hdi.mask = HDI_TEXT | HDI_FORMAT;
+                        hdi.pszText = textBuf;
+                        hdi.cchTextMax = 127;
+                        Header_GetItem(hWnd, i, &hdi);
 
-                    g.DrawString(textBuf, -1, &fontHeader, textRect, &sf, &textBrush);
+                        Gdiplus::RectF textRect((float)itemRc.left + 10.0f * scale, (float)itemRc.top, (float)(itemRc.right - itemRc.left) - 20.0f * scale, (float)(itemRc.bottom - itemRc.top));
+                        Gdiplus::StringFormat sf;
+                        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                        if (hdi.fmt & HDF_RIGHT) {
+                            sf.SetAlignment(Gdiplus::StringAlignmentFar);
+                        } else if (hdi.fmt & HDF_CENTER) {
+                            sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                        } else {
+                            sf.SetAlignment(Gdiplus::StringAlignmentNear);
+                        }
+
+                        g.DrawString(textBuf, -1, &fontHeader, textRect, &sf, &textBrush);
+                    }
 
                     if (i < itemCount - 1) {
                         Gdiplus::Pen sepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
-                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + 5.0f * scale, (float)itemRc.right - 1.0f, (float)itemRc.bottom - 5.0f * scale);
+                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + 6.0f * scale, (float)itemRc.right - 1.0f, (float)itemRc.bottom - 6.0f * scale);
                     }
                 }
             }
@@ -276,11 +314,18 @@ namespace {
         SendMessageW(g_hFileList, LVM_SETITEMTEXTW, index, (LPARAM)&lvi);
     }
 
+    void RefreshAddressHeader() {
+        if (g_hHeader && IsWindow(g_hHeader)) {
+            InvalidateRect(g_hHeader, NULL, FALSE);
+            UpdateWindow(g_hHeader);
+        }
+    }
+
     void NavigateRoot(HWND hwnd) {
         if (!g_client) return;
         g_prevPath = g_curPath;
         g_curPath = "";
-        if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, L"Danh sách ổ đĩa");
+        RefreshAddressHeader();
         SetWindowTextW(hwnd, L"LanRemote - Trình duyệt tệp (Danh sách ổ đĩa)");
         g_client->SendPacket(Protocol::MSG_DRIVE_LIST_REQUEST, nullptr, 0);
     }
@@ -300,7 +345,7 @@ namespace {
                 g_curPath = g_curPath.substr(0, pos);
                 if (g_curPath.length() == 2 && g_curPath[1] == ':') g_curPath += "\\";
             }
-            if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, Utils::Utf8ToWide(g_curPath).c_str());
+            RefreshAddressHeader();
             SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
 
             g_client->SendPacket(Protocol::MSG_DIR_REQUEST, g_curPath.c_str(), (int)g_curPath.size());
@@ -336,14 +381,14 @@ namespace {
         } else if (itemType == L"[Ổ ĐĨA]") {
             g_prevPath = g_curPath;
             g_curPath = itemName;
-            if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, Utils::Utf8ToWide(g_curPath).c_str());
+            RefreshAddressHeader();
             SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
             g_client->SendPacket(Protocol::MSG_DIR_REQUEST, g_curPath.c_str(), (int)g_curPath.size());
         } else if (itemType == L"[THƯ MỤC]") {
             g_prevPath = g_curPath;
             if (!g_curPath.empty() && g_curPath.back() != '\\' && g_curPath.back() != '/') g_curPath += "\\";
             g_curPath += itemName;
-            if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, Utils::Utf8ToWide(g_curPath).c_str());
+            RefreshAddressHeader();
             SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
             g_client->SendPacket(Protocol::MSG_DIR_REQUEST, g_curPath.c_str(), (int)g_curPath.size());
         } else {
@@ -673,10 +718,6 @@ namespace {
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_REFRESH, GetModuleHandle(NULL), NULL);
 
-                g_hAddressEdit = CreateWindowExW(0, L"EDIT", L"Danh sách ổ đĩa",
-                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
-                    0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_ADDR, GetModuleHandle(NULL), NULL);
-
                 g_hBtnDownload = CreateWindowExW(0, L"BUTTON", L"Tải về",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_DOWNLOAD, GetModuleHandle(NULL), NULL);
@@ -705,7 +746,7 @@ namespace {
 
                 g_hHeader = ListView_GetHeader(g_hFileList);
                 if (g_hHeader) {
-                    SetWindowLongPtrW(g_hHeader, GWL_STYLE, (GetWindowLongPtrW(g_hHeader, GWL_STYLE) & ~HDS_BUTTONS) | HDS_FLAT);
+                    SetWindowLongPtrW(g_hHeader, GWL_STYLE, (GetWindowLongPtrW(g_hHeader, GWL_STYLE) & ~(HDS_BUTTONS | WS_BORDER)) | HDS_FLAT);
                     g_oldHeaderProc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC, (LONG_PTR)HeaderSubclassProc);
                 }
 
@@ -726,11 +767,11 @@ namespace {
 
                 g_hFontNormal = CreateFontW((int)(-12.5f * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
                 g_hFontBtn = CreateFontW((int)(-12.0f * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-                SendMessageW(g_hAddressEdit, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hFileList, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hStatusLabel, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
                 g_curPath = "";
+                RefreshAddressHeader();
                 return 0;
             }
 
@@ -754,23 +795,9 @@ namespace {
                     gSep.DrawLine(&sepPen, (float)g_navSepX, (float)(navY + sepInset), (float)g_navSepX, (float)(navY + btnH - sepInset));
                 }
 
-                if (g_addrBoxRc.right > g_addrBoxRc.left && g_addrBoxRc.bottom > g_addrBoxRc.top) {
-                    Gdiplus::Graphics g(hdc);
-                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    Gdiplus::RectF arf((float)g_addrBoxRc.left + 0.5f, (float)g_addrBoxRc.top + 0.5f,
-                                       (float)(g_addrBoxRc.right - g_addrBoxRc.left) - 1.5f,
-                                       (float)(g_addrBoxRc.bottom - g_addrBoxRc.top) - 1.5f);
-                    Gdiplus::GraphicsPath ap;
-                    AddRoundRectPath(ap, arf, 7.0f * scale);
-                    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
-                    Gdiplus::Pen borderPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
-                    g.FillPath(&whiteBrush, &ap);
-                    g.DrawPath(&borderPen, &ap);
-
-                    float iconSz = 16.0f * scale;
-                    float iconX = arf.X + 10.0f * scale;
-                    float iconY = arf.Y + (arf.Height - iconSz) / 2.0f;
-                    UiIcons::Draw(g, g_curPath.empty() ? UiIcons::ICON_DISK : UiIcons::ICON_FOLDER, iconX, iconY, iconSz, iconSz);
+                if (g_listBoxRc.right > g_listBoxRc.left && g_listBoxRc.bottom > g_listBoxRc.top) {
+                    static HBRUSH hListBorderBrush = CreateSolidBrush(RGB(203, 213, 225));
+                    FrameRect(hdc, &g_listBoxRc, hListBorderBrush);
                 }
 
                 EndPaint(hwnd, &ps);
@@ -779,13 +806,6 @@ namespace {
 
             case WM_CTLCOLORSTATIC: {
                 HDC hdcStatic = (HDC)wp;
-                HWND hStatic = (HWND)lp;
-                if (hStatic == g_hAddressEdit) {
-                    SetTextColor(hdcStatic, RGB(30, 41, 59));
-                    SetBkColor(hdcStatic, RGB(255, 255, 255));
-                    static HBRUSH hAddrWhite = CreateSolidBrush(RGB(255, 255, 255));
-                    return (LRESULT)hAddrWhite;
-                }
                 SetTextColor(hdcStatic, RGB(100, 116, 139));
                 SetBkMode(hdcStatic, TRANSPARENT);
                 if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
@@ -939,15 +959,6 @@ namespace {
                 MoveWindow(g_hBtnUploadDir, curX, navY, btnUpDirW, btnH, TRUE);
                 MoveWindow(g_hBtnCancel, w - pad - btnCancelW, navY, btnCancelW, btnH, TRUE);
 
-                int addrY = navY + btnH + gap;
-                int addrW = w - pad * 2;
-                if (addrW < 100) addrW = 100;
-                g_addrBoxRc = { pad, addrY, pad + addrW, addrY + btnH };
-                int editH = (int)std::round(19.0f * scale);
-                int editY = addrY + (btnH - editH) / 2;
-                int editInset = (int)std::round(32.0f * scale);
-                MoveWindow(g_hAddressEdit, pad + editInset, editY, (addrW > editInset + 10) ? (addrW - editInset - (int)std::round(10.0f * scale)) : 60, editH, TRUE);
-
                 int progressH = (int)std::round(8.0f * scale);
                 int statusH = (int)std::round(24.0f * scale);
                 int bottomY = h - pad - statusH - progressH - (int)std::round(4.0f * scale);
@@ -955,20 +966,24 @@ namespace {
                 MoveWindow(g_hProgressBar, pad, bottomY, w - pad * 2, progressH, TRUE);
                 MoveWindow(g_hStatusLabel, pad, bottomY + progressH + (int)std::round(4.0f * scale), w - pad * 2, statusH, TRUE);
 
-                int listY = addrY + btnH + (int)std::round(10.0f * scale);
+                int listY = navY + btnH + (int)std::round(10.0f * scale);
                 int listH = bottomY - listY - gap;
                 if (listH < 60) listH = 60;
-                MoveWindow(g_hFileList, pad, listY, w - pad * 2, listH, TRUE);
+                int listW = w - pad * 2;
+                if (listW < 100) listW = 100;
+                g_listBoxRc = { pad - 1, listY - 1, pad + listW + 1, listY + listH + 1 };
+                MoveWindow(g_hFileList, pad, listY, listW, listH, TRUE);
 
                 int colTypeW = (int)std::round(124.0f * scale);
                 int colSizeW = (int)std::round(130.0f * scale);
                 int scrollW = GetSystemMetrics(SM_CXVSCROLL) + 4;
-                int colNameW = (w - pad * 2) - colTypeW - colSizeW - scrollW;
+                int colNameW = listW - colTypeW - colSizeW - scrollW;
                 if (colNameW < (int)(200.0f * scale)) colNameW = (int)(200.0f * scale);
 
                 ListView_SetColumnWidth(g_hFileList, 0, colNameW);
                 ListView_SetColumnWidth(g_hFileList, 1, colTypeW);
                 ListView_SetColumnWidth(g_hFileList, 2, colSizeW);
+                RefreshAddressHeader();
 
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -990,8 +1005,7 @@ namespace {
                         InsertFileRow(idx++, Utils::Utf8ToWide(line), L"[Ổ ĐĨA]", L"--");
                     }
                 }
-                if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, L"Danh sách ổ đĩa");
-                InvalidateRect(hwnd, &g_addrBoxRc, FALSE);
+                RefreshAddressHeader();
                 SetWindowTextW(hwnd, L"LanRemote - Trình duyệt tệp (Danh sách ổ đĩa)");
                 if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, L"✓ Đã tải danh sách ổ đĩa máy từ xa  •  Nhấp đúp để mở ổ đĩa");
                 return 0;
@@ -1005,9 +1019,8 @@ namespace {
 
                 if (content.rfind("ERROR:", 0) == 0) {
                     g_curPath = g_prevPath;
-                    if (g_hAddressEdit) {
-                        SetWindowTextW(g_hAddressEdit, g_curPath.empty() ? L"Danh sách ổ đĩa" : Utils::Utf8ToWide(g_curPath).c_str());
-                    }
+                    RefreshAddressHeader();
+                    SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + (g_curPath.empty() ? std::wstring(L"Danh sách ổ đĩa") : Utils::Utf8ToWide(g_curPath)) + L")").c_str());
                     MessageBoxW(hwnd, Utils::Utf8ToWide(content).c_str(), L"Lỗi truy cập thư mục", MB_OK | MB_ICONWARNING);
                     return 0;
                 }
@@ -1047,8 +1060,7 @@ namespace {
                     }
                 }
 
-                if (g_hAddressEdit) SetWindowTextW(g_hAddressEdit, Utils::Utf8ToWide(g_curPath).c_str());
-                InvalidateRect(hwnd, &g_addrBoxRc, FALSE);
+                RefreshAddressHeader();
                 SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
 
                 if (g_hStatusLabel) {
@@ -1319,7 +1331,8 @@ namespace {
                 g_hBtnUploadFile = NULL;
                 g_hBtnUploadDir = NULL;
                 g_hBtnCancel = NULL;
-                g_hAddressEdit = NULL;
+                g_hHeader = NULL;
+                g_oldHeaderProc = NULL;
                 g_hProgressBar = NULL;
                 g_hStatusLabel = NULL;
                 if (g_uploadThread.joinable()) {

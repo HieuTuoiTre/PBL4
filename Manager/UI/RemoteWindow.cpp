@@ -432,7 +432,7 @@ namespace {
 
     bool StepAudioVolume(int delta) {
         int cur = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
-        int next = std::clamp(cur + delta, 0, 300);
+        int next = std::clamp(cur + delta, 0, 100);
         if (next == cur) return false;
         AudioPlayer::SetVolume((float)next / 100.0f);
         return true;
@@ -510,7 +510,7 @@ namespace {
         bool isMuted = AudioPlayer::IsMuted();
         int volPercent = (int)std::round(AudioPlayer::GetVolume() * 100.0f);
         if (volPercent < 0) volPercent = 0;
-        if (volPercent > 300) volPercent = 300;
+        if (volPercent > 100) volPercent = 100;
 
         float pad = 12.0f * scale;
         float innerW = 190.0f * scale;
@@ -1332,14 +1332,14 @@ namespace {
                 }
 
                 if (wp == VK_UP && (GetKeyState(VK_CONTROL) < 0)) {
-                    AudioPlayer::IncreaseVolume();
+                    StepAudioVolume(10);
                     InvalidateToolbar();
                     RefreshAudioPopup();
                     return 0;
                 }
 
                 if (wp == VK_DOWN && (GetKeyState(VK_CONTROL) < 0)) {
-                    AudioPlayer::DecreaseVolume();
+                    StepAudioVolume(-10);
                     InvalidateToolbar();
                     RefreshAudioPopup();
                     return 0;
