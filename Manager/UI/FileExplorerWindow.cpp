@@ -62,6 +62,8 @@ namespace {
     bool g_showProgress = false;
     int g_progressPct = 0;
     int g_navSepX = 0;
+    constexpr UINT_PTR TIMER_STATUS_RESET_ID = 301;
+    std::wstring g_idleStatusText = L"Sẵn sàng  •  Hỗ trợ tải tệp & cây thư mục hoàn chỉnh với kiểm tra toàn vẹn CRC32";
     HIMAGELIST g_hImageList = NULL;
     TcpClient* g_client = nullptr;
 
@@ -336,6 +338,17 @@ namespace {
         } else if (g_showProgress && g_progressRc.right > g_progressRc.left) {
             InvalidateRect(hwnd, &g_progressRc, FALSE);
         }
+    }
+
+    void SetStatusText(HWND hwnd, const std::wstring& text, bool isIdle = false, UINT autoResetMs = 0) {
+        if (isIdle) g_idleStatusText = text;
+        if (hwnd && IsWindow(hwnd)) {
+            KillTimer(hwnd, TIMER_STATUS_RESET_ID);
+            if (autoResetMs > 0) {
+                SetTimer(hwnd, TIMER_STATUS_RESET_ID, autoResetMs, NULL);
+            }
+        }
+        if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, text.c_str());
     }
 
     void NavigateRoot(HWND hwnd) {
@@ -776,7 +789,9 @@ namespace {
                 g_progressPct = 0;
                 g_progressRc = {};
 
-                g_hStatusLabel = CreateWindowExW(0, L"STATIC", L"Sẵn sàng  •  Hỗ trợ tải tệp & cây thư mục hoàn chỉnh với kiểm tra toàn vẹn CRC32",
+                g_idleStatusText = L"Sẵn sàng  •  Hỗ trợ tải tệp & cây thư mục hoàn chỉnh với kiểm tra toàn vẹn CRC32";
+
+                g_hStatusLabel = CreateWindowExW(0, L"STATIC", g_idleStatusText.c_str(),
                     WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
                     0, 0, 0, 0, hwnd, (HMENU)IDC_FILE_STATUS, GetModuleHandle(NULL), NULL);
 
@@ -1052,7 +1067,7 @@ namespace {
                 }
                 RefreshAddressHeader();
                 SetWindowTextW(hwnd, L"LanRemote - Trình duyệt tệp (Danh sách ổ đĩa)");
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, L"✓ Đã tải danh sách ổ đĩa máy từ xa  •  Nhấp đúp để mở ổ đĩa");
+                SetStatusText(hwnd, L"✓ Đã tải danh sách ổ đĩa máy từ xa  •  Nhấp đúp để mở ổ đĩa", true);
                 return 0;
             }
 
@@ -1108,10 +1123,8 @@ namespace {
                 RefreshAddressHeader();
                 SetWindowTextW(hwnd, (L"LanRemote - Trình duyệt tệp (" + Utils::Utf8ToWide(g_curPath) + L")").c_str());
 
-                if (g_hStatusLabel) {
-                    std::wstring statusStr = L"✓ Thư mục: " + std::to_wstring(dirCount) + L"  •  Tệp tin: " + std::to_wstring(fileCount) + L"  •  Sẵn sàng truyền tải";
-                    SetWindowTextW(g_hStatusLabel, statusStr.c_str());
-                }
+                std::wstring statusStr = L"✓ Thư mục: " + std::to_wstring(dirCount) + L"  •  Tệp tin: " + std::to_wstring(fileCount) + L"  •  Sẵn sàng truyền tải";
+                SetStatusText(hwnd, statusStr, true);
                 return 0;
             }
 
@@ -1126,7 +1139,7 @@ namespace {
 
                 std::wstring statusStr = L"● Bắt đầu truyền batch: " + Utils::Utf8ToWide(rootName) +
                                          L" (" + std::to_wstring(totalFiles) + L" tệp, " + FormatBytes(totalBytes) + L")";
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
@@ -1139,7 +1152,7 @@ namespace {
                 SetProgressState(hwnd, true, 0);
 
                 std::wstring statusStr = L"● Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (0 / " + FormatBytes(total) + L" - 0%)";
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
@@ -1161,7 +1174,7 @@ namespace {
                 std::wstring statusStr = L"● Đang truyền: " + Utils::Utf8ToWide(dlName) + L" (" + FormatBytes(dl) +
                                          L" / " + FormatBytes(total) + L" - " + std::to_wstring(percent) + L"%) • " +
                                          FormatSpeed(speed) + L" • Đang tính CRC32...";
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
@@ -1180,7 +1193,7 @@ namespace {
                 } else {
                     statusStr = L"✖ Lỗi toàn vẹn dữ liệu: " + Utils::Utf8ToWide(dlName) + L" có mã CRC32 không khớp! Tệp tạm thời đã bị xóa an toàn.";
                 }
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
@@ -1192,14 +1205,14 @@ namespace {
                 SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✓ Đã hoàn tất toàn bộ cây thư mục/batch: " + Utils::Utf8ToWide(rootName) +
                                          L" • Tất cả các tệp đều đã được kiểm tra toàn vẹn CRC32 thành công";
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
             }
 
             case WM_FILE_CANCEL_MSG: {
                 SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✖ Thao tác truyền tải đã được hủy an toàn. Tệp tạm thời (.part) đã bị dọn dẹp sạch sẽ.";
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr, false, 10000);
                 return 0;
             }
 
@@ -1210,8 +1223,17 @@ namespace {
 
                 SetProgressState(hwnd, false, 0);
                 std::wstring statusStr = L"✖ Lỗi truyền tải: " + Utils::Utf8ToWide(errMsg);
-                if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, statusStr.c_str());
+                SetStatusText(hwnd, statusStr);
                 return 0;
+            }
+
+            case WM_TIMER: {
+                if (wp == TIMER_STATUS_RESET_ID) {
+                    KillTimer(hwnd, TIMER_STATUS_RESET_ID);
+                    if (g_hStatusLabel) SetWindowTextW(g_hStatusLabel, g_idleStatusText.c_str());
+                    return 0;
+                }
+                break;
             }
 
             case WM_COMMAND: {
@@ -1361,6 +1383,7 @@ namespace {
             }
 
             case WM_CLOSE:
+                KillTimer(hwnd, TIMER_STATUS_RESET_ID);
                 g_transferCancelled = true;
                 DestroyWindow(hwnd);
                 g_hFileWnd = NULL;
