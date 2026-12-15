@@ -61,6 +61,7 @@ namespace {
 
     HFONT g_hFontNormal = NULL;
     HFONT g_hFontBtn = NULL;
+    HFONT g_hFontStatus = NULL;
     HBRUSH g_hBgBrush = NULL;
 
     float GetDpiScale(HWND hwnd) {
@@ -452,12 +453,12 @@ namespace {
         InvalidateRect(g_hTaskList, NULL, FALSE);
 
         if (g_hStatusLabel) {
-            std::wstring statusStr = L"✓ Đang hiển thị " + std::to_wstring(groups.size()) + L" ứng dụng (" +
+            std::wstring statusStr = L"✓ Hiển thị " + std::to_wstring(groups.size()) + L" ứng dụng (" +
                                      std::to_wstring(fullList.size()) + L" tiến trình)";
             if (!g_searchQuery.empty()) {
                 statusStr += L" (Lọc: \"" + g_searchQuery + L"\")";
             }
-            statusStr += L"  •  Lăn chuột để xem danh sách  •  Nhấp đúp hoặc bấm \u25B6 để mở rộng  •  Chọn và bấm 'Kết thúc tác vụ' để đóng app";
+            statusStr += L"  •  Nhấp đúp hoặc bấm \u25B6 để mở rộng  •  Chọn và bấm 'Kết thúc tác vụ' để đóng";
             SetWindowTextW(g_hStatusLabel, statusStr.c_str());
         }
     }
@@ -638,14 +639,15 @@ namespace {
                 lvc.cx = (int)(120 * scale); lvc.fmt = LVCFMT_RIGHT; lvc.pszText = (LPWSTR)L"Ổ đĩa (Disk)"; SendMessageW(g_hTaskList, LVM_INSERTCOLUMNW, 3, (LPARAM)&lvc);
 
                 g_hStatusLabel = CreateWindowExW(0, L"STATIC", L"Đang kết nối nhận thông tin tiến trình...",
-                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
+                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
                     0, 0, 0, 0, hwnd, NULL, GetModuleHandle(NULL), NULL);
 
                 g_hFontNormal = CreateFontW((int)(-13 * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
                 g_hFontBtn = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                g_hFontStatus = CreateFontW((int)(-12 * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
                 SendMessageW(g_hSearchEdit, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
                 SendMessageW(g_hTaskList, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
-                SendMessageW(g_hStatusLabel, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+                SendMessageW(g_hStatusLabel, WM_SETFONT, (WPARAM)g_hFontStatus, TRUE);
 
                 SetFocus(g_hTaskList);
 
@@ -996,6 +998,7 @@ namespace {
                 }
                 if (g_hFontNormal) { DeleteObject(g_hFontNormal); g_hFontNormal = NULL; }
                 if (g_hFontBtn) { DeleteObject(g_hFontBtn); g_hFontBtn = NULL; }
+                if (g_hFontStatus) { DeleteObject(g_hFontStatus); g_hFontStatus = NULL; }
                 return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
