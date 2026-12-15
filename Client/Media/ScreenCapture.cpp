@@ -1,4 +1,5 @@
 #include "ScreenCapture.h"
+#include "../Core/Diagnostics.h"
 #include <turbojpeg.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -38,13 +39,21 @@ namespace {
         uint8_t preset = g_qualityPreset.load(std::memory_order_acquire);
         switch (preset) {
             case Protocol::QUALITY_LOW:
-                return { 50, TJSAMP_420 };
+                return { 45, TJSAMP_420 };
             case Protocol::QUALITY_HIGH:
                 return { 80, TJSAMP_420 };
             case Protocol::QUALITY_BALANCED:
             case Protocol::QUALITY_AUTO:
-            default:
+            default: {
+                const double changeRatio = (totalPixels > 0)
+                    ? static_cast<double>(changedArea) / static_cast<double>(totalPixels)
+                    : 1.0;
+                // Khi vùng thay đổi lớn, ưu tiên độ trễ thấp hơn độ nét tuyệt đối.
+                if (changeRatio >= 0.50) return { 45, TJSAMP_420 };
+                if (changeRatio >= 0.25) return { 50, TJSAMP_420 };
+                if (changeRatio >= 0.10) return { 55, TJSAMP_420 };
                 return { 65, TJSAMP_420 };
+            }
         }
     }
 
@@ -334,6 +343,40 @@ namespace {
             return false;
         }
 
+        RECT dirtyBounds = { g_dxgiWidth, g_dxgiHeight, 0, 0 };
+        bool hasDirtyRects = false;
+        bool hasMoveRects = false;
+        if (frameInfo.TotalMetadataBufferSize > 0) {
+            const size_t dirtyCapacity = (frameInfo.TotalMetadataBufferSize / sizeof(RECT)) + 1;
+            std::vector<RECT> dirtyRects(dirtyCapacity);
+            UINT rectCount = 0;
+            if (SUCCEEDED(g_dxgiDupl->GetFrameDirtyRects(
+                    static_cast<UINT>(dirtyRects.size() * sizeof(RECT)), dirtyRects.data(), &rectCount))) {
+                const UINT maxRects = static_cast<UINT>(dirtyRects.size());
+                for (UINT i = 0; i < rectCount && i < maxRects; ++i) {
+                    dirtyBounds.left = (std::min)(dirtyBounds.left, dirtyRects[i].left);
+                    dirtyBounds.top = (std::min)(dirtyBounds.top, dirtyRects[i].top);
+                    dirtyBounds.right = (std::max)(dirtyBounds.right, dirtyRects[i].right);
+                    dirtyBounds.bottom = (std::max)(dirtyBounds.bottom, dirtyRects[i].bottom);
+                    hasDirtyRects = true;
+                }
+            }
+            const size_t moveCapacity = (frameInfo.TotalMetadataBufferSize / sizeof(DXGI_OUTDUPL_MOVE_RECT)) + 1;
+            std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects(moveCapacity);
+            UINT moveCount = 0;
+            if (SUCCEEDED(g_dxgiDupl->GetFrameMoveRects(
+                    static_cast<UINT>(moveRects.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)), moveRects.data(), &moveCount))) {
+                hasMoveRects = moveCount > 0;
+            }
+        }
+
+        // Không có dirty/move metadata nghĩa là desktop không đổi trong frame này.
+        // Bỏ qua sớm để tránh copy, quét và nén lại toàn màn hình.
+        if (!hasDirtyRects && !hasMoveRects && !g_forceFullFrame.load(std::memory_order_acquire)) {
+            g_dxgiDupl->ReleaseFrame();
+            return false;
+        }
+
         ID3D11Texture2D* desktopTexture = nullptr;
         hr = desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&desktopTexture);
         desktopResource->Release();
@@ -370,7 +413,7 @@ namespace {
         int rowPitchElements = mapped.RowPitch / sizeof(uint32_t);
 
         bool forceFull = g_forceFullFrame.exchange(false, std::memory_order_acq_rel);
-        if (forceFull || g_dxgiPrevPixels.size() != (size_t)pixelsCount) {
+        if (forceFull || hasMoveRects || g_dxgiPrevPixels.size() != (size_t)pixelsCount) {
             g_dxgiPrevPixels.clear();
             g_dxgiPrevPixels.resize(pixelsCount);
             for (int y = 0; y < g_dxgiHeight; ++y) {
@@ -381,31 +424,34 @@ namespace {
             minX = 0; minY = 0;
             maxX = g_dxgiWidth - 1; maxY = g_dxgiHeight - 1;
         } else {
-            const size_t rowBytes = g_dxgiWidth * sizeof(uint32_t);
-            for (int y = 0; y < g_dxgiHeight; ++y) {
-                int prevRowOffset = y * g_dxgiWidth;
-                int curRowOffset = y * rowPitchElements;
+            const int scanMinX = (std::max)(0L, (std::min)(static_cast<LONG>(g_dxgiWidth - 1), dirtyBounds.left));
+            const int scanMinY = (std::max)(0L, (std::min)(static_cast<LONG>(g_dxgiHeight - 1), dirtyBounds.top));
+            const int scanMaxX = (std::max)(scanMinX, (std::min)(g_dxgiWidth, static_cast<int>(dirtyBounds.right)));
+            const int scanMaxY = (std::max)(scanMinY, (std::min)(g_dxgiHeight, static_cast<int>(dirtyBounds.bottom)));
+            const size_t rowBytes = static_cast<size_t>(scanMaxX - scanMinX) * sizeof(uint32_t);
+            for (int y = scanMinY; y < scanMaxY; ++y) {
+                const int prevRowOffset = y * g_dxgiWidth;
+                const int curRowOffset = y * rowPitchElements;
+                const uint32_t* curRow = &curPixels[curRowOffset + scanMinX];
+                uint32_t* prevRow = &g_dxgiPrevPixels[prevRowOffset + scanMinX];
 
-                if (std::memcmp(&curPixels[curRowOffset], &g_dxgiPrevPixels[prevRowOffset], rowBytes) == 0) {
-                    continue;
-                }
+                if (rowBytes > 0 && std::memcmp(curRow, prevRow, rowBytes) == 0) continue;
 
                 if (y < minY) minY = y;
                 if (y > maxY) maxY = y;
-
-                for (int x = 0; x < g_dxgiWidth; ++x) {
+                for (int x = scanMinX; x < scanMaxX; ++x) {
                     if (curPixels[curRowOffset + x] != g_dxgiPrevPixels[prevRowOffset + x]) {
                         if (x < minX) minX = x;
                         break;
                     }
                 }
-                for (int x = g_dxgiWidth - 1; x >= minX; --x) {
+                for (int x = scanMaxX - 1; x >= scanMinX; --x) {
                     if (curPixels[curRowOffset + x] != g_dxgiPrevPixels[prevRowOffset + x]) {
                         if (x > maxX) maxX = x;
                         break;
                     }
                 }
-                std::memcpy(&g_dxgiPrevPixels[prevRowOffset], &curPixels[curRowOffset], rowBytes);
+                if (rowBytes > 0) std::memcpy(prevRow, curRow, rowBytes);
             }
         }
 
@@ -657,6 +703,7 @@ namespace ScreenCapture {
         if (InitDxgi()) {
             g_useDxgi = true;
             std::cout << "[ScreenCapture] Active Engine: DirectX 11 Desktop Duplication (GPU Accelerated, 0% CPU Idle)\n";
+            Diagnostics::SetCaptureEngine("DXGI");
         } else {
             // Tự động chuyển về GDI BitBlt nếu card màn hình hoặc môi trường không hỗ trợ DXGI
             g_useDxgi = false;
@@ -666,6 +713,7 @@ namespace ScreenCapture {
                 return false;
             }
             std::cout << "[ScreenCapture] Active Engine: GDI BitBlt Fallback Engine\n";
+            Diagnostics::SetCaptureEngine("GDI");
         }
 
         g_isInitialized = true;
@@ -717,9 +765,9 @@ namespace ScreenCapture {
     }
 
     void SetVideoConfig(uint8_t /*qualityPreset*/, uint8_t /*targetFps*/) {
-        // Khóa cứng chất lượng BALANCED (65) và 30 FPS để giữ độ ổn định tối đa
+        // Giữ chất lượng BALANCED (65), chạy mục tiêu 60 FPS để kiểm thử tải cao.
         g_qualityPreset.store(Protocol::QUALITY_BALANCED, std::memory_order_release);
-        g_targetFps.store(30, std::memory_order_release);
+        g_targetFps.store(60, std::memory_order_release);
     }
 
     uint8_t GetQualityPreset() {
@@ -727,7 +775,7 @@ namespace ScreenCapture {
     }
 
     uint8_t GetTargetFps() {
-        return 30;
+        return 60;
     }
 
     const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight) {

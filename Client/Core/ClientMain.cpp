@@ -6,12 +6,15 @@
 #include <gdiplus.h>
 
 #include "SessionManager.h"
+#include "Diagnostics.h"
 #include "TrayIcon.h"
 #include "DiscoveryResponder.h"
 #include "RfbServerSession.h"
 #include "../System/InputInjector.h"
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow){
+
+    Diagnostics::Initialize(lpCmdLine);
 
     // Đặt độ phân giải bộ định thời Windows về 1ms (chuẩn 30 FPS mượt mà và ổn định)
     timeBeginPeriod(1);
@@ -42,6 +45,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         Gdiplus::GdiplusShutdown(gdiToken);
         if (hComCtl) FreeLibrary(hComCtl);
         timeEndPeriod(1);
+        Diagnostics::Shutdown();
         return 0; // Lập tức tắt tiến trình mới này, giữ nguyên tiến trình cũ đang chạy
     }
     // --------------------------------------------------
@@ -53,6 +57,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         if (hComCtl) FreeLibrary(hComCtl);
         timeEndPeriod(1);
         if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); } // Dọn dẹp Mutex
+        Diagnostics::Shutdown();
         return 1;
     }
 
@@ -68,6 +73,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         if (hComCtl) FreeLibrary(hComCtl);
         timeEndPeriod(1);
         if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); } // Dọn dẹp Mutex
+        Diagnostics::Shutdown();
         return 1;
     }
 
@@ -117,6 +123,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     // Khôi phục bộ định thời Windows
     timeEndPeriod(1);
+    Diagnostics::Shutdown();
 
     return 0;
 }

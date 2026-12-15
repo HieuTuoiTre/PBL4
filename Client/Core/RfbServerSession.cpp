@@ -1,5 +1,6 @@
 #include "RfbServerSession.h"
 #include "SessionManager.h"
+#include "Diagnostics.h"
 #include "../Media/ScreenCapture.h"
 #include "../System/InputInjector.h"
 
@@ -9,6 +10,8 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 
 namespace {
@@ -37,9 +40,51 @@ namespace {
 
     TcpServer g_server;
 
+    struct PendingFrame {
+        std::vector<char> packet;
+        double captureEncodeMs = 0.0;
+        int rectWidth = 0;
+        int rectHeight = 0;
+        int screenWidth = 0;
+        int screenHeight = 0;
+        bool isVideoFrame = false;
+    };
+
+    std::mutex g_sendQueueMutex;
+    std::condition_variable g_sendQueueCv;
+    std::deque<PendingFrame> g_sendQueue;
     std::thread g_acceptThread;
     std::thread g_receiveThread;
     std::thread g_transmitThread;
+    std::thread g_sendThread;
+
+    void ClearSendQueue() {
+        std::lock_guard<std::mutex> lock(g_sendQueueMutex);
+        g_sendQueue.clear();
+    }
+
+    void QueueLatestFrame(PendingFrame frame) {
+        {
+            std::lock_guard<std::mutex> lock(g_sendQueueMutex);
+            if (g_sendQueue.size() >= 1) {
+                g_sendQueue.pop_front();
+                Diagnostics::RecordDroppedFrame();
+            }
+            g_sendQueue.push_back(std::move(frame));
+        }
+        g_sendQueueCv.notify_one();
+    }
+
+    bool PopPendingFrame(PendingFrame& frame) {
+        std::unique_lock<std::mutex> lock(g_sendQueueMutex);
+        g_sendQueueCv.wait_for(lock, std::chrono::milliseconds(100), [] {
+            return !g_sendQueue.empty() || !g_isRunning || !g_isClientConnected;
+        });
+        if (g_sendQueue.empty()) return false;
+        frame = std::move(g_sendQueue.front());
+        g_sendQueue.pop_front();
+        return true;
+    }
 
     std::string g_serverName = "PBL4 VNC Server (DirectX 11)";
     int g_listenPort = Rfb::PORT_VNC;
@@ -355,19 +400,41 @@ namespace {
         SetState(Rfb::RFBSTATE_UNINITIALISED);
     }
 
+    void SendLoop() {
+        PendingFrame pending;
+        while (g_isRunning && g_isClientConnected) {
+            if (!PopPendingFrame(pending)) continue;
+
+            const auto sendStart = std::chrono::steady_clock::now();
+            if (!g_server.SendRaw(pending.packet.data(), static_cast<int>(pending.packet.size()))) {
+                g_isClientConnected.store(false, std::memory_order_release);
+                break;
+            }
+            const double sendMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - sendStart).count();
+            if (pending.isVideoFrame) {
+                Diagnostics::RecordFrame(pending.captureEncodeMs, sendMs, pending.packet.size(),
+                                         pending.rectWidth, pending.rectHeight,
+                                         pending.screenWidth, pending.screenHeight);
+            }
+        }
+    }
+
     void TransmitLoop() {
         if (!ScreenCapture::Initialize()) return;
         ScreenCapture::ForceFullFrame();
 
         std::vector<char> frameBuffer;
         frameBuffer.reserve(512 * 1024);
+        std::vector<char> rectPayload;
+        rectPayload.reserve(512 * 1024);
         int x, y, w, h;
         uint64_t lastEmptySendTime = GetTickCount64();
 
         auto nextFrameTime = std::chrono::steady_clock::now();
 
         while (g_isRunning && g_isClientConnected) {
-            nextFrameTime += std::chrono::microseconds(1000000 / 30); // Khóa cứng 30 FPS ổn định
+            nextFrameTime += std::chrono::microseconds(1000000 / 60); // Khóa cứng 60 FPS để kiểm thử
 
             if (g_forceFull.exchange(false, std::memory_order_acq_rel)) {
                 ScreenCapture::ForceFullFrame();
@@ -377,9 +444,12 @@ namespace {
             bool canSend = g_encodingsReceived.load(std::memory_order_acquire) &&
                            (g_updateRequested.load(std::memory_order_acquire) || g_hasReceivedInitialRequest.load(std::memory_order_acquire));
             if (canSend) {
+                const auto captureStart = std::chrono::steady_clock::now();
                 if (ScreenCapture::CaptureFrame(frameBuffer, x, y, w, h)) {
+                    const double captureEncodeMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - captureStart).count();
                     bool useTight = g_useTightJpeg.load(std::memory_order_acquire);
-                    std::vector<char> rectPayload;
+                    rectPayload.clear();
 
                     if (useTight) {
                         // Trích xuất JPEG Data từ frameBuffer (sau VideoDeltaHeader)
@@ -387,9 +457,9 @@ namespace {
                             const char* jpegPtr = frameBuffer.data() + sizeof(Protocol::VideoDeltaHeader);
                             size_t jpegLen = frameBuffer.size() - sizeof(Protocol::VideoDeltaHeader);
 
-                            rectPayload = Rfb::BuildTightJpegRectangle(
+                            Rfb::BuildTightJpegRectangle(
                                 (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h,
-                                jpegPtr, jpegLen
+                                jpegPtr, jpegLen, rectPayload
                             );
                         }
                     } else {
@@ -397,53 +467,54 @@ namespace {
                         int screenW = 0, screenH = 0;
                         const uint32_t* pixels = ScreenCapture::GetCurrentFramePixels(screenW, screenH);
                         if (pixels && screenW > 0 && screenH > 0) {
-                            rectPayload = Rfb::BuildRawRectangle(
+                            Rfb::BuildRawRectangle(
                                 (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h,
-                                pixels, screenW
+                                pixels, screenW, rectPayload
                             );
                         }
                     }
 
                     if (!rectPayload.empty()) {
                         Rfb::RfbFramebufferUpdateHeader updateHdr = Rfb::BuildUpdateHeader(1);
-                        std::vector<char> packet;
-                        packet.reserve(sizeof(updateHdr) + rectPayload.size());
+                        PendingFrame pending;
+                        pending.packet.reserve(sizeof(updateHdr) + rectPayload.size());
                         const char* uhPtr = reinterpret_cast<const char*>(&updateHdr);
-                        packet.insert(packet.end(), uhPtr, uhPtr + sizeof(updateHdr));
-                        packet.insert(packet.end(), rectPayload.begin(), rectPayload.end());
-
-                        if (!g_server.SendRaw(packet.data(), (int)packet.size())) {
-                            break;
-                        }
+                        pending.packet.insert(pending.packet.end(), uhPtr, uhPtr + sizeof(updateHdr));
+                        pending.packet.insert(pending.packet.end(), rectPayload.begin(), rectPayload.end());
+                        pending.captureEncodeMs = captureEncodeMs;
+                        pending.rectWidth = w;
+                        pending.rectHeight = h;
+                        pending.isVideoFrame = true;
+                        ScreenCapture::GetCurrentFramePixels(pending.screenWidth, pending.screenHeight);
+                        QueueLatestFrame(std::move(pending));
 
                         g_updateRequested.store(false, std::memory_order_release);
                         lastEmptySendTime = GetTickCount64();
                     }
                 } else if (g_updateRequested.load(std::memory_order_acquire)) {
-                    // Khi màn hình tĩnh hoàn toàn (0% GPU/CPU idle), nếu sau 500ms vẫn chưa có thay đổi,
-                    // gửi gói rỗng (numRectangles = 0) để đáp ứng yêu cầu của client và duy trì keep-alive socket
+                    // Khi màn hình tĩnh hoàn toàn, vẫn trả lời request bằng packet rỗng.
                     uint64_t nowMs = GetTickCount64();
                     if (nowMs - lastEmptySendTime >= 500) {
+                        PendingFrame pending;
                         Rfb::RfbFramebufferUpdateHeader emptyHdr = Rfb::BuildUpdateHeader(0);
-                        if (!g_server.SendRaw(reinterpret_cast<const char*>(&emptyHdr), sizeof(emptyHdr))) {
-                            break;
-                        }
+                        pending.packet.assign(reinterpret_cast<const char*>(&emptyHdr),
+                                              reinterpret_cast<const char*>(&emptyHdr) + sizeof(emptyHdr));
+                        QueueLatestFrame(std::move(pending));
                         g_updateRequested.store(false, std::memory_order_release);
                         lastEmptySendTime = nowMs;
                     }
                 }
             }
 
-            // Frame Pacer duy trì nhịp độ chuẩn xác
+            // Frame pacer: sleep the bulk of the interval and avoid a CPU-burning spin loop.
             auto now = std::chrono::steady_clock::now();
             if (nextFrameTime > now) {
-                auto sleepUs = std::chrono::duration_cast<std::chrono::microseconds>(nextFrameTime - now).count();
-                if (sleepUs > 2000) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(sleepUs - 1000));
+                const auto remaining = nextFrameTime - now;
+                if (remaining > std::chrono::milliseconds(1)) {
+                    std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
                 }
-                while (std::chrono::steady_clock::now() < nextFrameTime) {
-                    std::this_thread::yield();
-                }
+                // A single short sleep is preferable to continuously yielding for the tail.
+                std::this_thread::sleep_until(nextFrameTime);
             } else {
                 nextFrameTime = now;
             }
@@ -492,12 +563,17 @@ namespace {
             g_hasReceivedInitialRequest.store(false, std::memory_order_release);
             g_encodingsReceived.store(false, std::memory_order_release);
             g_useTightJpeg.store(false, std::memory_order_release);
+            ClearSendQueue();
 
             g_receiveThread = std::thread(ReceiveLoop);
             g_transmitThread = std::thread(TransmitLoop);
+            g_sendThread = std::thread(SendLoop);
 
             if (g_receiveThread.joinable()) g_receiveThread.join();
+            g_isClientConnected.store(false, std::memory_order_release);
+            g_sendQueueCv.notify_all();
             if (g_transmitThread.joinable()) g_transmitThread.join();
+            if (g_sendThread.joinable()) g_sendThread.join();
 
             g_isClientConnected.store(false, std::memory_order_release);
             SetState(Rfb::RFBSTATE_UNINITIALISED);
@@ -541,6 +617,7 @@ namespace RfbServer {
 
         g_isRunning.store(false, std::memory_order_release);
         g_isClientConnected.store(false, std::memory_order_release);
+        g_sendQueueCv.notify_all();
         SetState(Rfb::RFBSTATE_UNINITIALISED);
 
         g_server.Close();
@@ -548,6 +625,8 @@ namespace RfbServer {
         if (g_acceptThread.joinable()) g_acceptThread.join();
         if (g_receiveThread.joinable()) g_receiveThread.join();
         if (g_transmitThread.joinable()) g_transmitThread.join();
+        if (g_sendThread.joinable()) g_sendThread.join();
+        ClearSendQueue();
     }
 
     bool IsRunning() {

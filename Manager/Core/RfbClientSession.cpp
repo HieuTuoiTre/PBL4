@@ -6,6 +6,10 @@
 #include <vector>
 #include <chrono>
 #include <sstream>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
 
 namespace {
     std::atomic<bool> g_isConnected(false);
@@ -13,6 +17,99 @@ namespace {
 
     TcpClient g_client;
     std::thread g_workerThread;
+    std::thread g_decodeThread;
+
+    struct PendingRect {
+        enum class Kind { Jpeg, Raw, Solid } kind = Kind::Jpeg;
+        Protocol::VideoDeltaHeader delta = {};
+        std::vector<char> data;
+        uint32_t solidColor = 0;
+    };
+
+    struct PendingUpdate {
+        std::vector<PendingRect> rects;
+        uint64_t receivedAtMs = 0;
+    };
+
+    std::mutex g_decodeQueueMutex;
+    std::condition_variable g_decodeQueueCv;
+    std::deque<PendingUpdate> g_decodeQueue;
+    std::ofstream g_videoLog;
+    std::mutex g_videoLogMutex;
+    uint64_t g_decodeWindowStart = 0;
+    uint64_t g_decodeFrames = 0;
+    double g_decodeLatencyMs = 0.0;
+    uint64_t g_decodeDropped = 0;
+
+    void RecordDecodeMetrics(uint64_t receivedAtMs) {
+        const uint64_t now = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g_videoLogMutex);
+        ++g_decodeFrames;
+        g_decodeLatencyMs += static_cast<double>(now - receivedAtMs);
+        if (g_decodeWindowStart == 0) g_decodeWindowStart = now;
+        if (now - g_decodeWindowStart >= 1000 && g_videoLog.is_open()) {
+            const double seconds = static_cast<double>(now - g_decodeWindowStart) / 1000.0;
+            g_videoLog << "decode_fps=" << (static_cast<double>(g_decodeFrames) / seconds)
+                       << " receive_to_decode_ms=" << (g_decodeFrames ? g_decodeLatencyMs / g_decodeFrames : 0.0)
+                       << " queue_dropped=" << g_decodeDropped << "\n";
+            g_videoLog.flush();
+            g_decodeFrames = 0;
+            g_decodeLatencyMs = 0.0;
+            g_decodeDropped = 0;
+            g_decodeWindowStart = now;
+        }
+    }
+
+    void ClearDecodeQueue() {
+        std::lock_guard<std::mutex> lock(g_decodeQueueMutex);
+        g_decodeQueue.clear();
+    }
+
+    void QueueLatestUpdate(PendingUpdate update) {
+        {
+            std::lock_guard<std::mutex> lock(g_decodeQueueMutex);
+            if (g_decodeQueue.size() >= 1) {
+                g_decodeQueue.pop_front();
+                std::lock_guard<std::mutex> metricsLock(g_videoLogMutex);
+                ++g_decodeDropped;
+            }
+            g_decodeQueue.push_back(std::move(update));
+        }
+        g_decodeQueueCv.notify_one();
+    }
+
+    bool PopUpdate(PendingUpdate& update) {
+        std::unique_lock<std::mutex> lock(g_decodeQueueMutex);
+        g_decodeQueueCv.wait_for(lock, std::chrono::milliseconds(100), [] {
+            return !g_decodeQueue.empty() || !g_isConnected || g_shouldStop;
+        });
+        if (g_decodeQueue.empty()) return false;
+        update = std::move(g_decodeQueue.front());
+        g_decodeQueue.pop_front();
+        return true;
+    }
+
+    void DecodeLoop() {
+        PendingUpdate update;
+        while (g_isConnected && !g_shouldStop) {
+            if (!PopUpdate(update)) continue;
+            for (const PendingRect& rect : update.rects) {
+                if (rect.kind == PendingRect::Kind::Jpeg) {
+                    RemoteWindow::UpdateFrame(rect.delta, rect.data.data(), static_cast<int>(rect.data.size()));
+                } else if (rect.kind == PendingRect::Kind::Raw) {
+                    RemoteWindow::UpdateRawFrame(rect.delta.x, rect.delta.y, rect.delta.width, rect.delta.height,
+                                                 reinterpret_cast<const uint32_t*>(rect.data.data()), false);
+                } else {
+                    std::vector<uint32_t> fill(static_cast<size_t>(rect.delta.width) * rect.delta.height, rect.solidColor);
+                    RemoteWindow::UpdateRawFrame(rect.delta.x, rect.delta.y, rect.delta.width, rect.delta.height,
+                                                 fill.data(), false);
+                }
+            }
+            if (!update.rects.empty()) RemoteWindow::PresentFrame();
+            RecordDecodeMetrics(update.receivedAtMs);
+            update.rects.clear();
+        }
+    }
 
     int g_serverWidth = 1920;
     int g_serverHeight = 1080;
@@ -248,6 +345,8 @@ namespace {
 
             switch (msgType) {
                 case Rfb::SERVER_FRAMEBUFFER_UPDATE: {
+                    PendingUpdate update;
+                    update.receivedAtMs = GetTickCount64();
                     uint8_t pad = 0;
                     uint16_t numRects = 0;
                     if (!g_client.ReceiveExact((char*)&pad, 1) || !g_client.ReceiveExact((char*)&numRects, 2)) {
@@ -288,8 +387,11 @@ namespace {
                                     return;
                                 }
                                 uint32_t color = 0xFF000000 | ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
-                                std::vector<uint32_t> fillBuf((size_t)rw * rh, color);
-                                RemoteWindow::UpdateRawFrame((int)rx, (int)ry, (int)rw, (int)rh, fillBuf.data(), false);
+                                PendingRect rect;
+                                rect.kind = PendingRect::Kind::Solid;
+                                rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                                rect.solidColor = color;
+                                update.rects.push_back(std::move(rect));
 
                                 std::stringstream ss;
                                 ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/Fill Solid Color";
@@ -317,8 +419,11 @@ namespace {
                                     jpegBuf.resize(jpegLen);
                                     if (!g_client.ReceiveExact(jpegBuf.data(), (int)jpegLen)) return;
 
-                                    Protocol::VideoDeltaHeader delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
-                                    RemoteWindow::UpdateFrame(delta, jpegBuf.data(), (int)jpegLen);
+                                    PendingRect rect;
+                                    rect.kind = PendingRect::Kind::Jpeg;
+                                    rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                                    rect.data.assign(jpegBuf.begin(), jpegBuf.begin() + jpegLen);
+                                    update.rects.push_back(std::move(rect));
 
                                     std::stringstream ss;
                                     ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/JPEG " << (jpegLen / 1024) << "KB";
@@ -341,7 +446,11 @@ namespace {
                             std::vector<char> rawPixels(rawBytes);
                             if (!g_client.ReceiveExact(rawPixels.data(), (int)rawBytes)) return;
 
-                            RemoteWindow::UpdateRawFrame((int)rx, (int)ry, (int)rw, (int)rh, (const uint32_t*)rawPixels.data(), false);
+                            PendingRect rect;
+                            rect.kind = PendingRect::Kind::Raw;
+                            rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                            rect.data = std::move(rawPixels);
+                            update.rects.push_back(std::move(rect));
 
                             std::stringstream ss;
                             ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Raw " << (rawBytes / 1024) << "KB";
@@ -349,11 +458,10 @@ namespace {
                         }
                     }
 
-                    // Sau khi đã gom đủ toàn bộ các rectangles trong FramebufferUpdate:
-                    // Render frame hoàn chỉnh lên màn hình duy nhất 1 lần (loại bỏ hiện tượng quét mành từ trên xuống)
-                    RemoteWindow::PresentFrame();
+                    // Queue giới hạn 1 frame: ưu tiên frame mới nhất để tránh tích lũy độ trễ.
+                    QueueLatestUpdate(std::move(update));
 
-                    // Tiếp tục gửi FramebufferUpdateRequest để yêu cầu frame tiếp theo
+                    // Tiếp tục gửi FramebufferUpdateRequest để yêu cầu frame tiếp theo.
                     RfbClient::RequestUpdate(true);
                     break;
                 }
@@ -415,7 +523,17 @@ namespace RfbClient {
         if (g_workerThread.joinable()) return;
 
         g_shouldStop.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(g_videoLogMutex);
+            g_videoLog.open("Manager_video_diagnostic.log", std::ios::out | std::ios::trunc);
+            g_decodeWindowStart = GetTickCount64();
+            g_decodeFrames = 0;
+            g_decodeLatencyMs = 0.0;
+            g_decodeDropped = 0;
+        }
+        ClearDecodeQueue();
         g_workerThread = std::thread(WorkerLoop);
+        g_decodeThread = std::thread(DecodeLoop);
 
         // Yêu cầu khung hình đầy đủ (non-incremental = false) ngay khi RemoteWindow đã sẵn sàng
         RequestUpdate(false);
@@ -426,12 +544,22 @@ namespace RfbClient {
 
         g_shouldStop.store(true, std::memory_order_release);
         g_isConnected.store(false, std::memory_order_release);
+        g_decodeQueueCv.notify_all();
         SetState(Rfb::RFBSTATE_UNINITIALISED);
 
         g_client.Close();
 
         if (g_workerThread.joinable()) {
             g_workerThread.join();
+        }
+        g_decodeQueueCv.notify_all();
+        if (g_decodeThread.joinable()) {
+            g_decodeThread.join();
+        }
+        ClearDecodeQueue();
+        {
+            std::lock_guard<std::mutex> lock(g_videoLogMutex);
+            if (g_videoLog.is_open()) g_videoLog.close();
         }
     }
 
