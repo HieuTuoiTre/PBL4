@@ -231,7 +231,6 @@ namespace {
                 int itemCount = Header_GetItemCount(hWnd);
                 Gdiplus::FontFamily fontFamily(L"Segoe UI");
                 Gdiplus::Font fontHeader(&fontFamily, 12.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                Gdiplus::SolidBrush pathBrush(Gdiplus::Color(255, 30, 41, 59));
                 Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
 
                 for (int i = 0; i < itemCount; i++) {
@@ -256,7 +255,7 @@ namespace {
                         float textW = (float)(itemRc.right - itemRc.left) - 44.0f * scale;
                         if (textW > 1.0f) {
                             Gdiplus::RectF pathRect(textX, (float)itemRc.top, textW, itemH);
-                            g.DrawString(addrText.c_str(), -1, &fontHeader, pathRect, &sfPath, &pathBrush);
+                            g.DrawString(addrText.c_str(), -1, &fontHeader, pathRect, &sfPath, &textBrush);
                         }
                     } else {
                         wchar_t textBuf[128] = {0};
