@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <fstream>
+#include <unordered_map>
 
 namespace {
     std::atomic<bool> g_isConnected(false);
@@ -40,6 +41,17 @@ namespace {
     uint64_t g_decodeFrames = 0;
     double g_decodeLatencyMs = 0.0;
     uint64_t g_decodeDropped = 0;
+    std::unordered_map<std::string, uint64_t> g_videoEventCounts;
+
+    void LogVideoEvent(const char* stage, const std::string& detail) {
+        std::lock_guard<std::mutex> lock(g_videoLogMutex);
+        if (!g_videoLog.is_open() || !stage) return;
+        uint64_t& eventCount = g_videoEventCounts[stage];
+        if (++eventCount > 3) return; // Keep per-frame logging overhead bounded.
+        g_videoLog << "event_ms=" << GetTickCount64() << " stage=" << stage
+                   << " detail=\"" << detail << "\"\n";
+        g_videoLog.flush();
+    }
 
     void RecordDecodeMetrics(uint64_t receivedAtMs) {
         const uint64_t now = GetTickCount64();
@@ -105,7 +117,12 @@ namespace {
                                                  fill.data(), false);
                 }
             }
-            if (!update.rects.empty()) RemoteWindow::PresentFrame();
+            if (!update.rects.empty()) {
+                RemoteWindow::PresentFrame();
+                LogVideoEvent("frame_presented", "decoded framebuffer update presented");
+            } else {
+                LogVideoEvent("empty_update_decoded", "update contained no supported rectangles");
+            }
             RecordDecodeMetrics(update.receivedAtMs);
             update.rects.clear();
         }
@@ -340,6 +357,7 @@ namespace {
         while (g_isConnected && !g_shouldStop) {
             uint8_t msgType = 0;
             if (!g_client.ReceiveExact((char*)&msgType, 1)) {
+                LogVideoEvent("rfb_receive_stopped", "socket closed or failed while waiting for server message");
                 break;
             }
 
@@ -353,6 +371,7 @@ namespace {
                         return;
                     }
                     numRects = ntohs(numRects);
+                    LogVideoEvent("framebuffer_update_received", "rect_count=" + std::to_string(numRects));
 
                     for (uint16_t i = 0; i < numRects; ++i) {
                         Rfb::RfbRectangleHeader rectHdr;
@@ -365,6 +384,10 @@ namespace {
                         uint16_t rw = ntohs(rectHdr.width);
                         uint16_t rh = ntohs(rectHdr.height);
                         int32_t enc = (int32_t)ntohl((uint32_t)rectHdr.encodingType);
+                        LogVideoEvent("framebuffer_rectangle",
+                                      "encoding=" + std::to_string(enc) + " x=" + std::to_string(rx) +
+                                      " y=" + std::to_string(ry) + " w=" + std::to_string(rw) +
+                                      " h=" + std::to_string(rh));
 
                         if (enc == Rfb::ENCODING_DESKTOP_SIZE) {
                             // Cập nhật lại kích thước desktop nếu server thay đổi độ phân giải
@@ -459,7 +482,9 @@ namespace {
                     }
 
                     // Queue giới hạn 1 frame: ưu tiên frame mới nhất để tránh tích lũy độ trễ.
+                    const size_t queuedRectCount = update.rects.size();
                     QueueLatestUpdate(std::move(update));
+                    LogVideoEvent("framebuffer_update_queued", "rect_count=" + std::to_string(queuedRectCount));
 
                     // Tiếp tục gửi FramebufferUpdateRequest để yêu cầu frame tiếp theo.
                     RfbClient::RequestUpdate(true);
@@ -530,7 +555,9 @@ namespace RfbClient {
             g_decodeFrames = 0;
             g_decodeLatencyMs = 0.0;
             g_decodeDropped = 0;
+            g_videoEventCounts.clear();
         }
+        LogVideoEvent("rfb_decode_started", "worker and decoder threads starting; initial full update requested");
         ClearDecodeQueue();
         g_workerThread = std::thread(WorkerLoop);
         g_decodeThread = std::thread(DecodeLoop);
@@ -600,6 +627,7 @@ namespace RfbClient {
 
     void RequestUpdate(bool incremental) {
         if (!g_isConnected) return;
+        if (!incremental) LogVideoEvent("full_update_requested", "initial/non-incremental framebuffer request");
 
         Rfb::RfbFramebufferUpdateReq req;
         req.messageType = Rfb::CLIENT_FRAMEBUFFER_UPDATE_REQUEST;

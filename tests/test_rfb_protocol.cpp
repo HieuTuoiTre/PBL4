@@ -4,6 +4,7 @@
 #include "../Shared/RFB/RfbDefines.h"
 #include "../Shared/RFB/RfbMessages.h"
 #include "../Shared/RFB/KeySymMapping.h"
+#include "../Shared/RFB/RfbUpdateRequestTracker.h"
 
 using namespace Rfb;
 
@@ -25,6 +26,25 @@ int main() {
 
     std::cout << "[PASS] All RFB 3.8 PDU header sizes match RFC 6143 exact byte sizes!\n";
 
+    // Framebuffer updates are generated only for outstanding requests.
+    RfbUpdateRequestTracker requestTracker;
+    assert(!requestTracker.HasPendingRequest());
+    requestTracker.RequestUpdate();
+    assert(requestTracker.HasPendingRequest());
+    requestTracker.RequestUpdate();
+    assert(requestTracker.PendingRequestCount() == 2);
+    assert(requestTracker.CompleteOneRequest());
+    assert(requestTracker.PendingRequestCount() == 1);
+    assert(requestTracker.CompleteOneRequest());
+    assert(!requestTracker.HasPendingRequest());
+    assert(!requestTracker.CompleteOneRequest());
+
+    // No-change incremental capture must leave its request pending.
+    requestTracker.RequestUpdate();
+    assert(requestTracker.HasPendingRequest());
+    requestTracker.Reset();
+    assert(!requestTracker.HasPendingRequest());
+
     // 2. Verify KeySym Mapping
     assert(KeySymToWinVk(0xFF0D) == VK_RETURN);
     assert(KeySymToWinVk(0xFF1B) == VK_ESCAPE);
@@ -42,6 +62,16 @@ int main() {
     assert(KeySymToWinVk('a') == 'A');
     assert(KeySymToWinVk('A') == 'A');
     assert(KeySymToWinVk('1') == '1');
+
+    // Punctuation must map between RFB KeySyms and the matching Windows OEM keys.
+    assert(WinVkToKeySym(VK_OEM_COMMA, false) == ',');
+    assert(WinVkToKeySym(VK_OEM_PERIOD, false) == '.');
+    assert(WinVkToKeySym(VK_OEM_1, false) == ';');
+    assert(KeySymToWinVk(',') == VK_OEM_COMMA);
+    assert(KeySymToWinVk('.') == VK_OEM_PERIOD);
+    assert(KeySymToWinVk(';') == VK_OEM_1);
+    assert(WinVkToKeySym(VK_OEM_1, true) == ':');
+    assert(KeySymToWinVk(':') == VK_OEM_1);
 
     std::cout << "[PASS] KeySym mapping verified successfully!\n";
 

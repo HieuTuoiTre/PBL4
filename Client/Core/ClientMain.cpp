@@ -15,6 +15,7 @@
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow){
 
     Diagnostics::Initialize(lpCmdLine);
+    Diagnostics::LogEvent("client_startup", "WinMain entered");
 
     // Đặt độ phân giải bộ định thời Windows về 1ms (chuẩn 30 FPS mượt mà và ổn định)
     timeBeginPeriod(1);
@@ -38,6 +39,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     
     // Kiểm tra nếu thẻ bài (Mutex) này đã tồn tại trên hệ thống
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        Diagnostics::LogEvent("client_startup_aborted", "another Client process already owns the single-instance mutex");
         if (hMutex) {
             CloseHandle(hMutex);
         }
@@ -89,7 +91,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     });
 
     // 4.1 Khởi động chuẩn giao thức VNC / RFB 3.8 trên cổng 5900
-    RfbServer::Start(Rfb::PORT_VNC);
+    const bool rfbStarted = RfbServer::Start(Rfb::PORT_VNC);
+    Diagnostics::LogEvent(rfbStarted ? "rfb_server_started" : "rfb_server_start_failed",
+                          rfbStarted ? "listening on port 5900" : "failed to bind/listen on port 5900");
 
     // 5. Vòng lặp sự kiện (Message Loop) của luồng chính
     MSG msg = {0};

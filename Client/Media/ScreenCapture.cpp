@@ -9,6 +9,7 @@
 #include <iostream>
 #include <chrono>
 #include <atomic>
+#include <cstdio>
 
 namespace {
     bool g_isInitialized = false;
@@ -210,6 +211,9 @@ namespace {
         hr = dxgiOutput1->DuplicateOutput(g_d3dDevice, &g_dxgiDupl);
         dxgiOutput1->Release();
         if (FAILED(hr) || !g_dxgiDupl) {
+            char hrText[32] = {};
+            std::snprintf(hrText, sizeof(hrText), "HRESULT=0x%08lX", static_cast<unsigned long>(hr));
+            Diagnostics::LogEvent("dxgi_duplicate_output_failed", hrText);
             CleanupDxgi();
             return false;
         }
@@ -693,30 +697,38 @@ namespace ScreenCapture {
     bool Initialize() {
         if (g_isInitialized) return true;
 
+        Diagnostics::LogEvent("capture_init", "begin");
         g_needsRefinement = false;
         g_lastMotionTime = std::chrono::steady_clock::now();
 
         g_tjCompressor = tjInitCompress();
-        if (!g_tjCompressor) return false;
+        if (!g_tjCompressor) {
+            Diagnostics::LogEvent("capture_init_failed", "TurboJPEG compressor initialization failed");
+            return false;
+        }
 
         // Ưu tiên khởi tạo DirectX 11 Desktop Duplication API (GPU)
         if (InitDxgi()) {
             g_useDxgi = true;
             std::cout << "[ScreenCapture] Active Engine: DirectX 11 Desktop Duplication (GPU Accelerated, 0% CPU Idle)\n";
             Diagnostics::SetCaptureEngine("DXGI");
+            Diagnostics::LogEvent("capture_engine", "DXGI Desktop Duplication selected");
         } else {
             // Tự động chuyển về GDI BitBlt nếu card màn hình hoặc môi trường không hỗ trợ DXGI
             g_useDxgi = false;
             if (!InitGdi()) {
                 tjDestroy(g_tjCompressor);
                 g_tjCompressor = nullptr;
+                Diagnostics::LogEvent("capture_init_failed", "DXGI and GDI initialization both failed");
                 return false;
             }
             std::cout << "[ScreenCapture] Active Engine: GDI BitBlt Fallback Engine\n";
             Diagnostics::SetCaptureEngine("GDI");
+            Diagnostics::LogEvent("capture_engine", "DXGI initialization failed; GDI fallback selected");
         }
 
         g_isInitialized = true;
+        Diagnostics::LogEvent("capture_init", "success");
         return true;
     }
 

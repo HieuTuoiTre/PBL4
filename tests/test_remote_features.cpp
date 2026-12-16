@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <cassert>
 #include <cstring>
+#include <fstream>
+#include <cstdio>
 
 #include "../Shared/Protocol.h"
 #include "../Client/System/InputInjector.h"
 #include "../Client/Media/ScreenCapture.h"
+#include "../Client/Core/Diagnostics.h"
 
 namespace {
     int g_totalTests = 0;
@@ -35,6 +38,26 @@ namespace {
                       << " | " << detail << "\n";
         }
     }
+}
+
+// ======================================================================
+// GROUP 0: File-Based Diagnostics
+// ======================================================================
+void TestDiagnosticEventsAreWrittenToFile() {
+    PrintBanner("GROUP 0: File-Based Diagnostics");
+    const char* logPath = "Diagnostics_test.log";
+    std::remove(logPath);
+    Diagnostics::Initialize("--diagnostic", logPath);
+    Diagnostics::LogEvent("TEST_STAGE", "diagnostic_event_visible");
+    Diagnostics::Shutdown();
+
+    std::ifstream log(logPath);
+    std::string contents((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+    const bool recorded = contents.find("TEST_STAGE") != std::string::npos &&
+                          contents.find("diagnostic_event_visible") != std::string::npos;
+    ReportResult("0.1 Diagnostic events reach file", recorded,
+                 recorded ? "Stage and detail found in log" : "Event missing from diagnostic log");
+    std::remove(logPath);
 }
 
 // ======================================================================
@@ -132,7 +155,7 @@ void TestVideoQualityPresets() {
                      "AUTO=0, LOW=1, BALANCED=2, HIGH=3");
     }
 
-    // 3.2 Locked quality & FPS verification (BALANCED @ 30 FPS)
+    // 3.2 Locked quality & FPS verification (BALANCED @ 60 FPS)
     {
         ScreenCapture::SetVideoConfig(Protocol::QUALITY_LOW, 15);
         uint8_t p1 = ScreenCapture::GetQualityPreset();
@@ -142,10 +165,10 @@ void TestVideoQualityPresets() {
         uint8_t p2 = ScreenCapture::GetQualityPreset();
         uint8_t fps2 = ScreenCapture::GetTargetFps();
 
-        ReportResult("3.2 Locked BALANCED Quality & 30 FPS",
-                     p1 == Protocol::QUALITY_BALANCED && fps1 == 30 &&
-                     p2 == Protocol::QUALITY_BALANCED && fps2 == 30,
-                     "Preset locked to QUALITY_BALANCED and FPS locked to 30");
+        ReportResult("3.2 Locked BALANCED Quality & 60 FPS",
+                     p1 == Protocol::QUALITY_BALANCED && fps1 == 60 &&
+                     p2 == Protocol::QUALITY_BALANCED && fps2 == 60,
+                     "Preset locked to QUALITY_BALANCED and FPS locked to 60");
     }
 }
 
@@ -206,6 +229,7 @@ int main() {
     std::cout << "  LANREMOTE - OVERLAY TOOLBAR & REMOTE FEATURES TEST SUITE (M4)\n";
     std::cout << "======================================================================\n";
 
+    TestDiagnosticEventsAreWrittenToFile();
     TestProtocolPacketPacking();
     TestSpecialActionSerialization();
     TestVideoQualityPresets();

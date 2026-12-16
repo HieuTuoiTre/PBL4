@@ -1,5 +1,6 @@
 #include "RfbServerSession.h"
 #include "SessionManager.h"
+#include "../../Shared/RFB/RfbUpdateRequestTracker.h"
 #include "Diagnostics.h"
 #include "../Media/ScreenCapture.h"
 #include "../System/InputInjector.h"
@@ -13,12 +14,12 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <cstdio>
 
 namespace {
     std::atomic<bool> g_isRunning(false);
     std::atomic<bool> g_isClientConnected(false);
-    std::atomic<bool> g_updateRequested(false);
-    std::atomic<bool> g_hasReceivedInitialRequest(false);
+    RfbUpdateRequestTracker g_updateRequests;
     std::atomic<bool> g_encodingsReceived(false);
     std::atomic<bool> g_forceFull(true);
     std::atomic<bool> g_useTightJpeg(false);
@@ -306,6 +307,7 @@ namespace {
                     }
                     g_useTightJpeg.store(clientSupportsTight, std::memory_order_release);
                     g_encodingsReceived.store(true, std::memory_order_release);
+                    Diagnostics::LogEvent("rfb_set_encodings", clientSupportsTight ? "Tight JPEG" : "Raw only");
                     std::cout << "[RFB Server] Client Encodings received (Tight JPEG = " 
                               << (clientSupportsTight ? "YES" : "NO") << ")\n";
                     break;
@@ -323,11 +325,11 @@ namespace {
                         break;
                     }
 
-                    g_hasReceivedInitialRequest.store(true, std::memory_order_release);
+                    g_updateRequests.RequestUpdate();
                     if (incremental == 0) {
+                        Diagnostics::LogEvent("rfb_full_update_request_received", "Manager requested full framebuffer");
                         g_forceFull.store(true, std::memory_order_release);
                     }
-                    g_updateRequested.store(true, std::memory_order_release);
                     break;
                 }
 
@@ -402,6 +404,7 @@ namespace {
 
     void SendLoop() {
         PendingFrame pending;
+        uint64_t loggedSuccessfulSends = 0;
         while (g_isRunning && g_isClientConnected) {
             if (!PopPendingFrame(pending)) continue;
 
@@ -413,6 +416,9 @@ namespace {
             const double sendMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - sendStart).count();
             if (pending.isVideoFrame) {
+                if (++loggedSuccessfulSends <= 3) {
+                    Diagnostics::LogEvent("rfb_frame_sent", "video framebuffer update sent successfully");
+                }
                 Diagnostics::RecordFrame(pending.captureEncodeMs, sendMs, pending.packet.size(),
                                          pending.rectWidth, pending.rectHeight,
                                          pending.screenWidth, pending.screenHeight);
@@ -421,7 +427,11 @@ namespace {
     }
 
     void TransmitLoop() {
-        if (!ScreenCapture::Initialize()) return;
+        if (!ScreenCapture::Initialize()) {
+            Diagnostics::LogEvent("capture_thread_stopped", "ScreenCapture::Initialize failed");
+            return;
+        }
+        Diagnostics::LogEvent("capture_thread", "started");
         ScreenCapture::ForceFullFrame();
 
         std::vector<char> frameBuffer;
@@ -429,7 +439,9 @@ namespace {
         std::vector<char> rectPayload;
         rectPayload.reserve(512 * 1024);
         int x, y, w, h;
-        uint64_t lastEmptySendTime = GetTickCount64();
+        uint64_t noFrameCount = 0;
+        uint64_t noFrameLogTime = GetTickCount64();
+        uint64_t loggedProducedFrames = 0;
 
         auto nextFrameTime = std::chrono::steady_clock::now();
 
@@ -440,12 +452,17 @@ namespace {
                 ScreenCapture::ForceFullFrame();
             }
 
-            // Gửi khung hình khi có yêu cầu từ client (hoặc liên tục khi có chuyển động)
+            // Chỉ capture khi client đang có framebuffer update request chưa được đáp ứng.
             bool canSend = g_encodingsReceived.load(std::memory_order_acquire) &&
-                           (g_updateRequested.load(std::memory_order_acquire) || g_hasReceivedInitialRequest.load(std::memory_order_acquire));
+                           g_updateRequests.HasPendingRequest();
             if (canSend) {
                 const auto captureStart = std::chrono::steady_clock::now();
                 if (ScreenCapture::CaptureFrame(frameBuffer, x, y, w, h)) {
+                    ++loggedProducedFrames;
+                    if (loggedProducedFrames <= 3) {
+                        Diagnostics::LogEvent("capture_frame", "frame captured and encoded");
+                    }
+                    noFrameCount = 0;
                     const double captureEncodeMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - captureStart).count();
                     bool useTight = g_useTightJpeg.load(std::memory_order_acquire);
@@ -488,21 +505,32 @@ namespace {
                         ScreenCapture::GetCurrentFramePixels(pending.screenWidth, pending.screenHeight);
                         QueueLatestFrame(std::move(pending));
 
-                        g_updateRequested.store(false, std::memory_order_release);
-                        lastEmptySendTime = GetTickCount64();
+                        g_updateRequests.CompleteOneRequest();
+                    } else {
+                        ++noFrameCount;
+                        const uint64_t nowMs = GetTickCount64();
+                        if (nowMs - noFrameLogTime >= 1000) {
+                            char detail[96] = {};
+                            std::snprintf(detail, sizeof(detail), "captured frame but built no RFB payload %llu times in 1s",
+                                          static_cast<unsigned long long>(noFrameCount));
+                            Diagnostics::LogEvent("rfb_payload_empty", detail);
+                            noFrameCount = 0;
+                            noFrameLogTime = nowMs;
+                        }
                     }
-                } else if (g_updateRequested.load(std::memory_order_acquire)) {
-                    // Khi màn hình tĩnh hoàn toàn, vẫn trả lời request bằng packet rỗng.
-                    uint64_t nowMs = GetTickCount64();
-                    if (nowMs - lastEmptySendTime >= 500) {
-                        PendingFrame pending;
-                        Rfb::RfbFramebufferUpdateHeader emptyHdr = Rfb::BuildUpdateHeader(0);
-                        pending.packet.assign(reinterpret_cast<const char*>(&emptyHdr),
-                                              reinterpret_cast<const char*>(&emptyHdr) + sizeof(emptyHdr));
-                        QueueLatestFrame(std::move(pending));
-                        g_updateRequested.store(false, std::memory_order_release);
-                        lastEmptySendTime = nowMs;
+                } else {
+                    ++noFrameCount;
+                    const uint64_t nowMs = GetTickCount64();
+                    if (nowMs - noFrameLogTime >= 1000) {
+                        char detail[96] = {};
+                        std::snprintf(detail, sizeof(detail), "CaptureFrame returned false %llu times in 1s",
+                                      static_cast<unsigned long long>(noFrameCount));
+                        Diagnostics::LogEvent("capture_returned_false", detail);
+                        noFrameCount = 0;
+                        noFrameLogTime = nowMs;
                     }
+                    // Keep an incremental request outstanding while the framebuffer is unchanged.
+                    // The next captured change will satisfy it; do not synthesize empty updates.
                 }
             }
 
@@ -558,9 +586,8 @@ namespace {
             }
 
             g_isClientConnected.store(true, std::memory_order_release);
-            g_updateRequested.store(false, std::memory_order_release);
+            g_updateRequests.Reset();
             g_forceFull.store(true, std::memory_order_release);
-            g_hasReceivedInitialRequest.store(false, std::memory_order_release);
             g_encodingsReceived.store(false, std::memory_order_release);
             g_useTightJpeg.store(false, std::memory_order_release);
             ClearSendQueue();
@@ -643,7 +670,7 @@ namespace RfbServer {
 
     void ForceFullUpdate() {
         g_forceFull.store(true, std::memory_order_release);
-        g_updateRequested.store(true, std::memory_order_release);
+        g_updateRequests.RequestUpdate();
     }
 
 } // namespace RfbServer

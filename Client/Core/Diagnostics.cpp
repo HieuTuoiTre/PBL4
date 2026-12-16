@@ -71,11 +71,11 @@ void FlushWindowLocked(const std::chrono::steady_clock::time_point now) {
 }
 } // namespace
 
-void Initialize(const char* commandLine) {
+void Initialize(const char* commandLine, const char* logPath) {
     if (!HasDiagnosticFlag(commandLine)) return;
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_log.open("Client_diagnostic.log", std::ios::out | std::ios::trunc);
+    g_log.open((logPath && *logPath) ? logPath : "Client_diagnostic.log", std::ios::out | std::ios::trunc);
     if (!g_log.is_open()) return;
 
     g_enabled.store(true, std::memory_order_release);
@@ -101,6 +101,16 @@ void SetCaptureEngine(const char* engineName) {
     if (!IsEnabled() || !engineName) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_engine = engineName;
+}
+
+void LogEvent(const char* stage, const char* detail) {
+    if (!IsEnabled() || !stage) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_log.is_open()) return;
+    g_log << "event_ms=" << GetTickCount64() << " stage=" << stage;
+    if (detail && *detail) g_log << " detail=\"" << detail << "\"";
+    g_log << "\n";
+    g_log.flush();
 }
 
 void RecordFrame(double captureEncodeMs, double sendMs, std::size_t frameBytes,
