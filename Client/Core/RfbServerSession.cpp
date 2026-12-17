@@ -446,7 +446,7 @@ namespace {
         auto nextFrameTime = std::chrono::steady_clock::now();
 
         while (g_isRunning && g_isClientConnected) {
-            nextFrameTime += std::chrono::microseconds(1000000 / 60); // Khóa cứng 60 FPS để kiểm thử
+            nextFrameTime += std::chrono::microseconds(1000000 / 30); // Khóa nhịp 30 FPS ổn định lâu dài
 
             if (g_forceFull.exchange(false, std::memory_order_acq_rel)) {
                 ScreenCapture::ForceFullFrame();
@@ -455,9 +455,11 @@ namespace {
             // Chỉ capture khi client đang có framebuffer update request chưa được đáp ứng.
             bool canSend = g_encodingsReceived.load(std::memory_order_acquire) &&
                            g_updateRequests.HasPendingRequest();
+            bool producedFrame = false;
             if (canSend) {
                 const auto captureStart = std::chrono::steady_clock::now();
                 if (ScreenCapture::CaptureFrame(frameBuffer, x, y, w, h)) {
+                    producedFrame = true;
                     ++loggedProducedFrames;
                     if (loggedProducedFrames <= 3) {
                         Diagnostics::LogEvent("capture_frame", "frame captured and encoded");
@@ -534,17 +536,23 @@ namespace {
                 }
             }
 
-            // Frame pacer: sleep the bulk of the interval and avoid a CPU-burning spin loop.
-            auto now = std::chrono::steady_clock::now();
-            if (nextFrameTime > now) {
-                const auto remaining = nextFrameTime - now;
-                if (remaining > std::chrono::milliseconds(1)) {
-                    std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
-                }
-                // A single short sleep is preferable to continuously yielding for the tail.
-                std::this_thread::sleep_until(nextFrameTime);
+            if (!producedFrame && canSend && ScreenCapture::IsUsingDxgi()) {
+                // AcquireNextFrame(16) đã tự chờ DWM sync; bỏ qua giấc ngủ phần bù 33.3ms để tránh
+                // hiệu ứng double-sleep (16ms + 17ms) làm tụt FPS xuống một nửa khi timeout 1 nhịp.
+                nextFrameTime = std::chrono::steady_clock::now();
             } else {
-                nextFrameTime = now;
+                // Frame pacer: sleep the bulk of the interval and avoid a CPU-burning spin loop.
+                auto now = std::chrono::steady_clock::now();
+                if (nextFrameTime > now) {
+                    const auto remaining = nextFrameTime - now;
+                    if (remaining > std::chrono::milliseconds(1)) {
+                        std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
+                    }
+                    // A single short sleep is preferable to continuously yielding for the tail.
+                    std::this_thread::sleep_until(nextFrameTime);
+                } else {
+                    nextFrameTime = now;
+                }
             }
         }
 

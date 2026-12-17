@@ -24,7 +24,6 @@ namespace UiIcons {
         ICON_VIEW_ONLY,
         ICON_FULLSCREEN,
         ICON_EXIT_FULLSCREEN,
-        ICON_SHIELD_KEY,
         ICON_WINDOWS_KEY,
         ICON_CHAT,
         ICON_FOLDER,

@@ -92,17 +92,35 @@ namespace InputHandler {
     }
 
     void ReleaseModifiers() {
-        if (!s_isControlling) return;
-        SendKey(VK_CONTROL, 0);
-        SendKey(VK_MENU, 0);
-        SendKey(VK_SHIFT, 0);
-        SendKey(VK_LWIN, 0);
-        SendKey(VK_RWIN, 0);
-        s_rfbButtonMask = 0;
+        if (!RfbClient::IsConnected()) {
+            s_rfbButtonMask = 0;
+            return;
+        }
+        const WPARAM mods[] = {
+            VK_LCONTROL, VK_RCONTROL,
+            VK_LMENU,    VK_RMENU,
+            VK_LSHIFT,   VK_RSHIFT,
+            VK_LWIN,     VK_RWIN
+        };
+        for (WPARAM vk : mods) {
+            RfbClient::SendKey(vk, false, false);
+        }
+        if (s_rfbButtonMask != 0) {
+            s_rfbButtonMask = 0;
+            uint16_t rfbX = (uint16_t)(s_lastSentX < 0 ? 0 : s_lastSentX);
+            uint16_t rfbY = (uint16_t)(s_lastSentY < 0 ? 0 : s_lastSentY);
+            RfbClient::SendPointer(0, rfbX, rfbY);
+        }
     }
 
     void ToggleControlling() {
-        s_isControlling = !s_isControlling;
+        if (s_isControlling) {
+            ReleaseModifiers();
+            s_isControlling = false;
+        } else {
+            s_isControlling = true;
+            ReleaseModifiers();
+        }
     }
 
     bool IsControlling() {

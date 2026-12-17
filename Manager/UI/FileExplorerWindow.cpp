@@ -29,8 +29,9 @@
 #define WM_FILE_END_DL          (WM_APP + 205)
 #define WM_FILE_BATCH_START_MSG (WM_APP + 206)
 #define WM_FILE_BATCH_END_MSG   (WM_APP + 207)
-#define WM_FILE_CANCEL_MSG      (WM_APP + 208)
-#define WM_FILE_ERROR_MSG       (WM_APP + 209)
+#define WM_FILE_CANCEL_MSG       (WM_APP + 208)
+#define WM_FILE_ERROR_MSG        (WM_APP + 209)
+#define WM_FILE_DISCONNECTED_MSG (WM_APP + 210)
 
 #define IDC_FILE_LIST           2001
 #define IDC_FILE_ROOT           2002
@@ -674,7 +675,9 @@ namespace {
         fileStream.close();
 
         if (sendFailed) {
-            ReportTransferError("Mất kết nối trong lúc tải tệp lên!");
+            if (!g_transferCancelled) {
+                ReportTransferError("Mất kết nối trong lúc tải tệp lên!");
+            }
             return;
         }
 
@@ -868,7 +871,9 @@ namespace {
         }
 
         if (sendFailed) {
-            ReportTransferError("Mất kết nối trong lúc tải thư mục lên!");
+            if (!g_transferCancelled) {
+                ReportTransferError("Mất kết nối trong lúc tải thư mục lên!");
+            }
             return;
         }
 
@@ -1407,6 +1412,13 @@ namespace {
                 return 0;
             }
 
+            case WM_FILE_DISCONNECTED_MSG: {
+                SetProgressState(hwnd, false, 0);
+                std::wstring statusStr = L"⚠ Truyền tệp bị gián đoạn do mất kết nối, tệp tạm (.part) đã được dọn dẹp. Vui lòng thực hiện lại.";
+                SetStatusText(hwnd, statusStr, false, 0);
+                return 0;
+            }
+
             case WM_TIMER: {
                 if (wp == TIMER_STATUS_RESET_ID) {
                     KillTimer(hwnd, TIMER_STATUS_RESET_ID);
@@ -1908,5 +1920,35 @@ namespace FileExplorerWindow {
         LeaveCriticalSection(&g_fileCs);
 
         if (g_hFileWnd) PostMessageW(g_hFileWnd, WM_FILE_CANCEL_MSG, 0, 0);
+    }
+
+    void OnConnectionLost() {
+        bool wasActive = g_transferActive.load();
+        bool fileOpen = false;
+        if (g_csInit) {
+            EnterCriticalSection(&g_fileCs);
+            fileOpen = g_fileMgr.IsOpen();
+            if (!wasActive && !fileOpen) {
+                LeaveCriticalSection(&g_fileCs);
+                return;
+            }
+            g_transferCancelled = true;
+            g_transferActive = false;
+            g_downloadInBatch = false;
+            g_uploadHadError = true;
+            g_pendingSavePath.clear();
+            g_fileMgr.AbortAndCleanup();
+            LeaveCriticalSection(&g_fileCs);
+        } else {
+            if (!wasActive) return;
+            g_transferCancelled = true;
+            g_transferActive = false;
+            g_downloadInBatch = false;
+            g_uploadHadError = true;
+        }
+
+        if (g_hFileWnd && IsWindow(g_hFileWnd)) {
+            PostMessageW(g_hFileWnd, WM_FILE_DISCONNECTED_MSG, 0, 0);
+        }
     }
 }

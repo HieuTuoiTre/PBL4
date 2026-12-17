@@ -37,4 +37,6 @@ namespace FileExplorerWindow {
     bool IsTransferActive();
 
     void CancelCurrentTransfer();
+
+    void OnConnectionLost();
 }

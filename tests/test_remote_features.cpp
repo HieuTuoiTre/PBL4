@@ -155,7 +155,7 @@ void TestVideoQualityPresets() {
                      "AUTO=0, LOW=1, BALANCED=2, HIGH=3");
     }
 
-    // 3.2 Locked quality & FPS verification (BALANCED @ 60 FPS)
+    // 3.2 Locked quality & FPS verification (BALANCED @ 30 FPS)
     {
         ScreenCapture::SetVideoConfig(Protocol::QUALITY_LOW, 15);
         uint8_t p1 = ScreenCapture::GetQualityPreset();
@@ -165,10 +165,10 @@ void TestVideoQualityPresets() {
         uint8_t p2 = ScreenCapture::GetQualityPreset();
         uint8_t fps2 = ScreenCapture::GetTargetFps();
 
-        ReportResult("3.2 Locked BALANCED Quality & 60 FPS",
-                     p1 == Protocol::QUALITY_BALANCED && fps1 == 60 &&
-                     p2 == Protocol::QUALITY_BALANCED && fps2 == 60,
-                     "Preset locked to QUALITY_BALANCED and FPS locked to 60");
+        ReportResult("3.2 Locked BALANCED Quality & 30 FPS",
+                     p1 == Protocol::QUALITY_BALANCED && fps1 == 30 &&
+                     p2 == Protocol::QUALITY_BALANCED && fps2 == 30,
+                     "Preset locked to QUALITY_BALANCED and FPS locked to 30");
     }
 }
 

@@ -42,6 +42,8 @@ namespace {
     double g_decodeLatencyMs = 0.0;
     uint64_t g_decodeDropped = 0;
     std::unordered_map<std::string, uint64_t> g_videoEventCounts;
+    std::mutex g_disconnectCbMutex;
+    RfbClient::DisconnectCallback g_disconnectCallback;
 
     void LogVideoEvent(const char* stage, const std::string& detail) {
         std::lock_guard<std::mutex> lock(g_videoLogMutex);
@@ -351,6 +353,22 @@ namespace {
     }
 
     void WorkerLoop() {
+        struct WorkerDisconnectGuard {
+            ~WorkerDisconnectGuard() {
+                if (!g_shouldStop.load(std::memory_order_acquire)) {
+                    g_isConnected.store(false, std::memory_order_release);
+                    RfbClient::DisconnectCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(g_disconnectCbMutex);
+                        cb = g_disconnectCallback;
+                    }
+                    if (cb) {
+                        cb("Kênh hình ảnh RFB (Port 5900) bị ngắt kết nối.");
+                    }
+                }
+            }
+        } disconnectGuard;
+
         std::vector<char> jpegBuf;
         jpegBuf.reserve(512 * 1024);
 
@@ -564,11 +582,13 @@ namespace RfbClient {
 
         // Yêu cầu khung hình đầy đủ (non-incremental = false) ngay khi RemoteWindow đã sẵn sàng
         RequestUpdate(false);
+        // Gối đầu thêm 1 request incremental để duy trì pipeline 2-frame khi mạng có độ trễ
+        if (!g_compatibilityMode.load(std::memory_order_acquire)) {
+            RequestUpdate(true);
+        }
     }
 
     void Disconnect() {
-        if (!g_isConnected) return;
-
         g_shouldStop.store(true, std::memory_order_release);
         g_isConnected.store(false, std::memory_order_release);
         g_decodeQueueCv.notify_all();
@@ -588,6 +608,11 @@ namespace RfbClient {
             std::lock_guard<std::mutex> lock(g_videoLogMutex);
             if (g_videoLog.is_open()) g_videoLog.close();
         }
+    }
+
+    void SetDisconnectCallback(DisconnectCallback cb) {
+        std::lock_guard<std::mutex> lock(g_disconnectCbMutex);
+        g_disconnectCallback = std::move(cb);
     }
 
     bool IsConnected() {

@@ -27,6 +27,7 @@ namespace {
     std::atomic<uint8_t> g_targetFps(30);
     std::atomic<bool> g_forceFullFrame(false);
     bool g_needsRefinement = false;
+    RECT g_refineBounds = { 0, 0, 0, 0 };
     std::chrono::steady_clock::time_point g_lastMotionTime = std::chrono::steady_clock::now();
 
     struct CompressionConfig {
@@ -49,33 +50,45 @@ namespace {
                 const double changeRatio = (totalPixels > 0)
                     ? static_cast<double>(changedArea) / static_cast<double>(totalPixels)
                     : 1.0;
-                // Khi vùng thay đổi lớn, ưu tiên độ trễ thấp hơn độ nét tuyệt đối.
-                if (changeRatio >= 0.50) return { 45, TJSAMP_420 };
-                if (changeRatio >= 0.25) return { 50, TJSAMP_420 };
+                // Khi vùng thay đổi lớn (cuộn trang/toàn màn hình), tạm hạ JPEG xuống Q28 để giữ mượt,
+                // sau đó Progressive Refinement sẽ tự làm nét lại Q70 khi dừng chuyển động 150ms.
+                if (changeRatio >= 0.45) return { 28, TJSAMP_420 };
+                if (changeRatio >= 0.25) return { 45, TJSAMP_420 };
                 if (changeRatio >= 0.10) return { 55, TJSAMP_420 };
                 return { 65, TJSAMP_420 };
             }
         }
     }
 
-    // Nén khung hoàn thiện toàn màn hình (Progressive Refinement) sắc nét tối ưu khi dừng chuyển động
-    // Chỉ kích hoạt 1 lần duy nhất khi người dùng dừng tay 150ms để chữ không bị mờ
-    bool EncodeRefinementFrame(const uint32_t* pixels, int width, int height,
-                               std::vector<char>& outBuffer,
-                               int& outX, int& outY, int& outWidth, int& outHeight) {
-        if (!pixels || width <= 0 || height <= 0 || !g_tjCompressor) return false;
+    // Nén vùng màn hình cần tinh chỉnh (Progressive Refinement) khi người dùng dừng chuyển động
+    // Chỉ kích hoạt sau 150ms đứng yên nếu frame trước bị nén ở quality < 65
+    bool EncodeRefinementRect(const uint32_t* pixels, int frameWidth, int frameHeight,
+                              int rx, int ry, int rw, int rh,
+                              std::vector<char>& outBuffer,
+                              int& outX, int& outY, int& outWidth, int& outHeight) {
+        if (!pixels || frameWidth <= 0 || frameHeight <= 0 || !g_tjCompressor) return false;
 
-        outX = 0;
-        outY = 0;
-        outWidth = width;
-        outHeight = height;
+        rx = (std::max)(0, rx);
+        ry = (std::max)(0, ry);
+        int rRight = (std::min)(frameWidth, rx + rw);
+        int rBottom = (std::min)(frameHeight, ry + rh);
+        rw = rRight - rx;
+        rh = rBottom - ry;
+        if (rw <= 0 || rh <= 0) return false;
 
+        outX = rx;
+        outY = ry;
+        outWidth = rw;
+        outHeight = rh;
+
+        const unsigned char* cropPtr =
+            reinterpret_cast<const unsigned char*>(pixels + (static_cast<size_t>(ry) * frameWidth + rx));
         int compressRes = tjCompress2(
             g_tjCompressor,
-            (const unsigned char*)pixels,
-            width,
-            width * sizeof(uint32_t),
-            height,
+            cropPtr,
+            rw,
+            frameWidth * static_cast<int>(sizeof(uint32_t)),
+            rh,
             TJPF_BGRX,
             &g_jpegBuf,
             &g_jpegBufSize,
@@ -88,11 +101,45 @@ namespace {
             return false;
         }
 
-        Protocol::VideoDeltaHeader delta = { 0, 0, width, height };
+        Protocol::VideoDeltaHeader delta = { rx, ry, rw, rh };
         outBuffer.resize(sizeof(delta) + g_jpegBufSize);
         std::memcpy(outBuffer.data(), &delta, sizeof(delta));
         std::memcpy(outBuffer.data() + sizeof(delta), g_jpegBuf, g_jpegBufSize);
         return true;
+    }
+
+    void RecordRefinementArea(int x, int y, int w, int h, int quality) {
+        if (quality >= 65 || w <= 0 || h <= 0) return;
+
+        if (!g_needsRefinement) {
+            g_refineBounds = { x, y, x + w, y + h };
+            g_needsRefinement = true;
+        } else {
+            g_refineBounds.left = (std::min)(g_refineBounds.left, static_cast<LONG>(x));
+            g_refineBounds.top = (std::min)(g_refineBounds.top, static_cast<LONG>(y));
+            g_refineBounds.right = (std::max)(g_refineBounds.right, static_cast<LONG>(x + w));
+            g_refineBounds.bottom = (std::max)(g_refineBounds.bottom, static_cast<LONG>(y + h));
+        }
+        g_lastMotionTime = std::chrono::steady_clock::now();
+    }
+
+    bool TryEncodePendingRefinement(const uint32_t* pixels, int width, int height,
+                                    std::vector<char>& outBuffer,
+                                    int& outX, int& outY, int& outWidth, int& outHeight) {
+        if (!g_needsRefinement || !pixels || width <= 0 || height <= 0) return false;
+        auto now = std::chrono::steady_clock::now();
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastMotionTime).count();
+        if (elapsedMs < 150) return false;
+
+        g_needsRefinement = false;
+        RECT bounds = g_refineBounds;
+        g_refineBounds = { 0, 0, 0, 0 };
+        return EncodeRefinementRect(
+            pixels, width, height,
+            bounds.left, bounds.top,
+            bounds.right - bounds.left, bounds.bottom - bounds.top,
+            outBuffer, outX, outY, outWidth, outHeight
+        );
     }
 
     // Forward declarations for fallback engine
@@ -110,10 +157,19 @@ namespace {
     int g_dxgiWidth = 0;
     int g_dxgiHeight = 0;
     std::vector<uint32_t> g_dxgiPrevPixels;
+    std::vector<uint32_t> g_dxgiCurPixels;
+    std::vector<RECT> g_dirtyRectsScratch;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> g_moveRectsScratch;
     std::chrono::steady_clock::time_point g_lastDxgiRetryTime = std::chrono::steady_clock::now();
+    int g_dxgiRetryFailures = 0;
+    constexpr int MAX_DXGI_RETRIES = 3;
+    constexpr int DXGI_RETRY_INTERVAL_MS = 5000;
 
     void CleanupDxgi() {
         g_dxgiPrevPixels.clear();
+        g_dxgiCurPixels.clear();
+        g_dirtyRectsScratch.clear();
+        g_moveRectsScratch.clear();
         if (g_stagingTexture) { g_stagingTexture->Release(); g_stagingTexture = nullptr; }
         if (g_dxgiDupl) { g_dxgiDupl->Release(); g_dxgiDupl = nullptr; }
         if (g_d3dContext) { g_d3dContext->Release(); g_d3dContext = nullptr; }
@@ -283,11 +339,24 @@ namespace {
 
     bool CaptureDxgiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight) {
         if (!g_dxgiDupl || !g_stagingTexture || !g_tjCompressor) {
-            // Thử tái khởi tạo DXGI định kỳ mỗi 500ms nếu trước đó bị mất quyền truy cập (UAC / Lock Screen)
-            auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastDxgiRetryTime).count() >= 500) {
-                g_lastDxgiRetryTime = now;
-                if (!InitDxgi()) {
+            // Chỉ thử tái khởi tạo DXGI tối đa 3 lần (mỗi lần cách 5 giây) để tránh spam tạo/hủy D3D11Device gây giật khựng
+            if (g_dxgiRetryFailures < MAX_DXGI_RETRIES) {
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastDxgiRetryTime).count() >= DXGI_RETRY_INTERVAL_MS) {
+                    g_lastDxgiRetryTime = now;
+                    if (InitDxgi()) {
+                        g_dxgiRetryFailures = 0;
+                    } else {
+                        ++g_dxgiRetryFailures;
+                        if (g_dxgiRetryFailures >= MAX_DXGI_RETRIES) {
+                            g_useDxgi = false;
+                            Diagnostics::SetCaptureEngine("GDI");
+                            Diagnostics::LogEvent("capture_engine", "DXGI retry limit reached; staying on GDI fallback");
+                        }
+                        InitGdi();
+                        return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                    }
+                } else {
                     InitGdi();
                     return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
                 }
@@ -295,41 +364,44 @@ namespace {
                 InitGdi();
                 return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
             }
-            return false;
         }
 
         DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
         IDXGIResource* desktopResource = nullptr;
 
-        // Timeout 25ms: Đủ biên độ cho DWM bàn giao khung 60Hz mà không bị lỡ nhịp (tránh rớt khung hình xuống 30 FPS)
-        HRESULT hr = g_dxgiDupl->AcquireNextFrame(25, &frameInfo, &desktopResource);
+        // Timeout 16ms: Phản hồi nhanh cho DWM và đảm bảo nhịp tinh chỉnh 150ms trong ngân sách 30 FPS
+        HRESULT hr = g_dxgiDupl->AcquireNextFrame(16, &frameInfo, &desktopResource);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             // Khi vừa kết nối hoặc màn hình tĩnh tuyệt đối, chủ động chụp 1 frame ban đầu để Manager không bị trắng màn hình
             if (g_dxgiPrevPixels.empty()) {
                 g_forceFullFrame.store(false, std::memory_order_relaxed);
                 if (GrabGdiInitialSnapshot(g_dxgiPrevPixels, g_dxgiWidth, g_dxgiHeight)) {
                     g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                    g_refineBounds = { 0, 0, 0, 0 };
+                    return EncodeRefinementRect(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
+                                                0, 0, g_dxgiWidth, g_dxgiHeight,
+                                                outBuffer, outX, outY, outWidth, outHeight);
                 }
             }
             if (g_forceFullFrame.exchange(false, std::memory_order_acq_rel)) {
                 if (!g_dxgiPrevPixels.empty()) {
                     g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                    g_refineBounds = { 0, 0, 0, 0 };
+                    return EncodeRefinementRect(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
+                                                0, 0, g_dxgiWidth, g_dxgiHeight,
+                                                outBuffer, outX, outY, outWidth, outHeight);
                 } else if (GrabGdiInitialSnapshot(g_dxgiPrevPixels, g_dxgiWidth, g_dxgiHeight)) {
                     g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
+                    g_refineBounds = { 0, 0, 0, 0 };
+                    return EncodeRefinementRect(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
+                                                0, 0, g_dxgiWidth, g_dxgiHeight,
+                                                outBuffer, outX, outY, outWidth, outHeight);
                 }
             }
-            if (g_needsRefinement && !g_dxgiPrevPixels.empty()) {
-                auto now = std::chrono::steady_clock::now();
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastMotionTime).count();
-                if (elapsedMs >= 150) {
-                    g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
-                }
-            }
-            return false;
+            return TryEncodePendingRefinement(
+                g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
+                outBuffer, outX, outY, outWidth, outHeight
+            );
         }
 
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL ||
@@ -352,25 +424,45 @@ namespace {
         bool hasMoveRects = false;
         if (frameInfo.TotalMetadataBufferSize > 0) {
             const size_t dirtyCapacity = (frameInfo.TotalMetadataBufferSize / sizeof(RECT)) + 1;
-            std::vector<RECT> dirtyRects(dirtyCapacity);
-            UINT rectCount = 0;
+            if (g_dirtyRectsScratch.size() < dirtyCapacity) {
+                g_dirtyRectsScratch.resize(dirtyCapacity);
+            }
+            UINT dirtyBytes = 0;
             if (SUCCEEDED(g_dxgiDupl->GetFrameDirtyRects(
-                    static_cast<UINT>(dirtyRects.size() * sizeof(RECT)), dirtyRects.data(), &rectCount))) {
-                const UINT maxRects = static_cast<UINT>(dirtyRects.size());
+                    static_cast<UINT>(g_dirtyRectsScratch.size() * sizeof(RECT)),
+                    g_dirtyRectsScratch.data(), &dirtyBytes))) {
+                const UINT rectCount = dirtyBytes / static_cast<UINT>(sizeof(RECT));
+                const UINT maxRects = static_cast<UINT>(g_dirtyRectsScratch.size());
                 for (UINT i = 0; i < rectCount && i < maxRects; ++i) {
-                    dirtyBounds.left = (std::min)(dirtyBounds.left, dirtyRects[i].left);
-                    dirtyBounds.top = (std::min)(dirtyBounds.top, dirtyRects[i].top);
-                    dirtyBounds.right = (std::max)(dirtyBounds.right, dirtyRects[i].right);
-                    dirtyBounds.bottom = (std::max)(dirtyBounds.bottom, dirtyRects[i].bottom);
+                    dirtyBounds.left = (std::min)(dirtyBounds.left, g_dirtyRectsScratch[i].left);
+                    dirtyBounds.top = (std::min)(dirtyBounds.top, g_dirtyRectsScratch[i].top);
+                    dirtyBounds.right = (std::max)(dirtyBounds.right, g_dirtyRectsScratch[i].right);
+                    dirtyBounds.bottom = (std::max)(dirtyBounds.bottom, g_dirtyRectsScratch[i].bottom);
                     hasDirtyRects = true;
                 }
             }
             const size_t moveCapacity = (frameInfo.TotalMetadataBufferSize / sizeof(DXGI_OUTDUPL_MOVE_RECT)) + 1;
-            std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects(moveCapacity);
-            UINT moveCount = 0;
+            if (g_moveRectsScratch.size() < moveCapacity) {
+                g_moveRectsScratch.resize(moveCapacity);
+            }
+            UINT moveBytes = 0;
             if (SUCCEEDED(g_dxgiDupl->GetFrameMoveRects(
-                    static_cast<UINT>(moveRects.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)), moveRects.data(), &moveCount))) {
-                hasMoveRects = moveCount > 0;
+                    static_cast<UINT>(g_moveRectsScratch.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)),
+                    g_moveRectsScratch.data(), &moveBytes))) {
+                const UINT moveCount = moveBytes / static_cast<UINT>(sizeof(DXGI_OUTDUPL_MOVE_RECT));
+                const UINT maxMoves = static_cast<UINT>(g_moveRectsScratch.size());
+                for (UINT i = 0; i < moveCount && i < maxMoves; ++i) {
+                    const DXGI_OUTDUPL_MOVE_RECT& mr = g_moveRectsScratch[i];
+                    const LONG mw = mr.DestinationRect.right - mr.DestinationRect.left;
+                    const LONG mh = mr.DestinationRect.bottom - mr.DestinationRect.top;
+                    if (mw > 0 && mh > 0) {
+                        dirtyBounds.left = (std::min)(dirtyBounds.left, (std::min)(mr.DestinationRect.left, mr.SourcePoint.x));
+                        dirtyBounds.top = (std::min)(dirtyBounds.top, (std::min)(mr.DestinationRect.top, mr.SourcePoint.y));
+                        dirtyBounds.right = (std::max)(dirtyBounds.right, (std::max)(mr.DestinationRect.right, mr.SourcePoint.x + mw));
+                        dirtyBounds.bottom = (std::max)(dirtyBounds.bottom, (std::max)(mr.DestinationRect.bottom, mr.SourcePoint.y + mh));
+                        hasMoveRects = true;
+                    }
+                }
             }
         }
 
@@ -401,56 +493,93 @@ namespace {
             return false;
         }
 
-        // Copy từ VRAM sang Staging Texture (GPU copy cực nhanh < 0.5ms)
-        g_d3dContext->CopyResource(g_stagingTexture, desktopTexture);
+        const int pixelsCount = g_dxgiWidth * g_dxgiHeight;
+        bool forceFull = g_forceFullFrame.exchange(false, std::memory_order_acq_rel);
+        bool needFullCopy = forceFull || (g_dxgiPrevPixels.size() != static_cast<size_t>(pixelsCount)) ||
+                            (!hasDirtyRects && !hasMoveRects);
+
+        int copyMinX = 0, copyMinY = 0, copyMaxX = g_dxgiWidth, copyMaxY = g_dxgiHeight;
+        if (!needFullCopy) {
+            copyMinX = (std::max)(0, static_cast<int>(dirtyBounds.left));
+            copyMinY = (std::max)(0, static_cast<int>(dirtyBounds.top));
+            copyMaxX = (std::min)(g_dxgiWidth, static_cast<int>(dirtyBounds.right));
+            copyMaxY = (std::min)(g_dxgiHeight, static_cast<int>(dirtyBounds.bottom));
+            if (copyMinX >= copyMaxX || copyMinY >= copyMaxY) {
+                desktopTexture->Release();
+                g_dxgiDupl->ReleaseFrame();
+                return false;
+            }
+        }
+
+        // Copy từ VRAM sang Staging Texture: chỉ copy vùng dirty/move bằng CopySubresourceRegion khi có thể
+        if (needFullCopy || (copyMinX == 0 && copyMinY == 0 && copyMaxX == g_dxgiWidth && copyMaxY == g_dxgiHeight)) {
+            g_d3dContext->CopyResource(g_stagingTexture, desktopTexture);
+            copyMinX = 0; copyMinY = 0; copyMaxX = g_dxgiWidth; copyMaxY = g_dxgiHeight;
+        } else {
+            D3D11_BOX copyBox = {};
+            copyBox.left = static_cast<UINT>(copyMinX);
+            copyBox.top = static_cast<UINT>(copyMinY);
+            copyBox.front = 0;
+            copyBox.right = static_cast<UINT>(copyMaxX);
+            copyBox.bottom = static_cast<UINT>(copyMaxY);
+            copyBox.back = 1;
+            g_d3dContext->CopySubresourceRegion(
+                g_stagingTexture, 0,
+                static_cast<UINT>(copyMinX), static_cast<UINT>(copyMinY), 0,
+                desktopTexture, 0, &copyBox
+            );
+        }
         desktopTexture->Release();
         g_dxgiDupl->ReleaseFrame();
 
-        // Map bộ đệm sang CPU để nén
+        // Map staging -> copy tuần tự 1 lần sang CPU RAM (g_dxgiCurPixels) rồi Unmap ngay
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         hr = g_d3dContext->Map(g_stagingTexture, 0, D3D11_MAP_READ, 0, &mapped);
         if (FAILED(hr) || !mapped.pData) return false;
 
-        int pixelsCount = g_dxgiWidth * g_dxgiHeight;
-        int minX = g_dxgiWidth, minY = g_dxgiHeight, maxX = -1, maxY = -1;
-        const uint32_t* curPixels = (const uint32_t*)mapped.pData;
-        int rowPitchElements = mapped.RowPitch / sizeof(uint32_t);
+        if (g_dxgiCurPixels.size() != static_cast<size_t>(pixelsCount)) {
+            g_dxgiCurPixels.resize(pixelsCount);
+        }
+        const uint32_t* mappedPixels = reinterpret_cast<const uint32_t*>(mapped.pData);
+        const int rowPitchElements = static_cast<int>(mapped.RowPitch / sizeof(uint32_t));
+        const size_t copyRowBytes = static_cast<size_t>(copyMaxX - copyMinX) * sizeof(uint32_t);
+        for (int y = copyMinY; y < copyMaxY; ++y) {
+            std::memcpy(
+                &g_dxgiCurPixels[static_cast<size_t>(y) * g_dxgiWidth + copyMinX],
+                &mappedPixels[static_cast<size_t>(y) * rowPitchElements + copyMinX],
+                copyRowBytes
+            );
+        }
+        g_d3dContext->Unmap(g_stagingTexture, 0);
 
-        bool forceFull = g_forceFullFrame.exchange(false, std::memory_order_acq_rel);
-        if (forceFull || hasMoveRects || g_dxgiPrevPixels.size() != (size_t)pixelsCount) {
-            g_dxgiPrevPixels.clear();
-            g_dxgiPrevPixels.resize(pixelsCount);
-            for (int y = 0; y < g_dxgiHeight; ++y) {
-                std::memcpy(&g_dxgiPrevPixels[y * g_dxgiWidth],
-                            &curPixels[y * rowPitchElements],
-                            g_dxgiWidth * sizeof(uint32_t));
+        int minX = g_dxgiWidth, minY = g_dxgiHeight, maxX = -1, maxY = -1;
+
+        if (needFullCopy) {
+            if (g_dxgiPrevPixels.size() != static_cast<size_t>(pixelsCount)) {
+                g_dxgiPrevPixels.resize(pixelsCount);
             }
+            std::memcpy(g_dxgiPrevPixels.data(), g_dxgiCurPixels.data(), static_cast<size_t>(pixelsCount) * sizeof(uint32_t));
             minX = 0; minY = 0;
             maxX = g_dxgiWidth - 1; maxY = g_dxgiHeight - 1;
         } else {
-            const int scanMinX = (std::max)(0L, (std::min)(static_cast<LONG>(g_dxgiWidth - 1), dirtyBounds.left));
-            const int scanMinY = (std::max)(0L, (std::min)(static_cast<LONG>(g_dxgiHeight - 1), dirtyBounds.top));
-            const int scanMaxX = (std::max)(scanMinX, (std::min)(g_dxgiWidth, static_cast<int>(dirtyBounds.right)));
-            const int scanMaxY = (std::max)(scanMinY, (std::min)(g_dxgiHeight, static_cast<int>(dirtyBounds.bottom)));
-            const size_t rowBytes = static_cast<size_t>(scanMaxX - scanMinX) * sizeof(uint32_t);
-            for (int y = scanMinY; y < scanMaxY; ++y) {
-                const int prevRowOffset = y * g_dxgiWidth;
-                const int curRowOffset = y * rowPitchElements;
-                const uint32_t* curRow = &curPixels[curRowOffset + scanMinX];
-                uint32_t* prevRow = &g_dxgiPrevPixels[prevRowOffset + scanMinX];
+            const size_t rowBytes = copyRowBytes;
+            for (int y = copyMinY; y < copyMaxY; ++y) {
+                const size_t rowOffset = static_cast<size_t>(y) * g_dxgiWidth;
+                const uint32_t* curRow = &g_dxgiCurPixels[rowOffset + copyMinX];
+                uint32_t* prevRow = &g_dxgiPrevPixels[rowOffset + copyMinX];
 
                 if (rowBytes > 0 && std::memcmp(curRow, prevRow, rowBytes) == 0) continue;
 
                 if (y < minY) minY = y;
                 if (y > maxY) maxY = y;
-                for (int x = scanMinX; x < scanMaxX; ++x) {
-                    if (curPixels[curRowOffset + x] != g_dxgiPrevPixels[prevRowOffset + x]) {
+                for (int x = copyMinX; x < copyMaxX; ++x) {
+                    if (g_dxgiCurPixels[rowOffset + x] != g_dxgiPrevPixels[rowOffset + x]) {
                         if (x < minX) minX = x;
                         break;
                     }
                 }
-                for (int x = scanMaxX - 1; x >= scanMinX; --x) {
-                    if (curPixels[curRowOffset + x] != g_dxgiPrevPixels[prevRowOffset + x]) {
+                for (int x = copyMaxX - 1; x >= copyMinX; --x) {
+                    if (g_dxgiCurPixels[rowOffset + x] != g_dxgiPrevPixels[rowOffset + x]) {
                         if (x > maxX) maxX = x;
                         break;
                     }
@@ -460,21 +589,11 @@ namespace {
         }
 
         if (minX > maxX || minY > maxY) {
-            g_d3dContext->Unmap(g_stagingTexture, 0);
-            if (g_needsRefinement && !g_dxgiPrevPixels.empty()) {
-                auto now = std::chrono::steady_clock::now();
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastMotionTime).count();
-                if (elapsedMs >= 150) {
-                    g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight, outBuffer, outX, outY, outWidth, outHeight);
-                }
-            }
-            return false;
+            return TryEncodePendingRefinement(
+                g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
+                outBuffer, outX, outY, outWidth, outHeight
+            );
         }
-
-        // Màn hình có chuyển động: Đánh dấu cần làm nét (Progressive Refinement) khi dừng
-        g_needsRefinement = true;
-        g_lastMotionTime = std::chrono::steady_clock::now();
 
         int alignedX = minX & ~1;
         int alignedY = minY & ~1;
@@ -488,16 +607,20 @@ namespace {
         outWidth = alignedW;
         outHeight = alignedH;
 
-        const unsigned char* cropStartPtr = ((const unsigned char*)mapped.pData) + (outY * mapped.RowPitch) + (outX * 4);
+        const unsigned char* cropStartPtr =
+            reinterpret_cast<const unsigned char*>(&g_dxgiPrevPixels[static_cast<size_t>(outY) * g_dxgiWidth + outX]);
+        const int prevPitchBytes = g_dxgiWidth * static_cast<int>(sizeof(uint32_t));
 
         int changedArea = outWidth * outHeight;
         CompressionConfig cfg = GetCompressionConfig(changedArea, pixelsCount);
+
+        RecordRefinementArea(outX, outY, outWidth, outHeight, cfg.quality);
 
         int compressRes = tjCompress2(
             g_tjCompressor,
             cropStartPtr,
             outWidth,
-            mapped.RowPitch,
+            prevPitchBytes,
             outHeight,
             TJPF_BGRX,
             &g_jpegBuf,
@@ -506,8 +629,6 @@ namespace {
             cfg.quality,
             TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE
         );
-
-        g_d3dContext->Unmap(g_stagingTexture, 0);
 
         if (compressRes != 0 || !g_jpegBuf || g_jpegBufSize == 0) {
             return false;
@@ -641,20 +762,11 @@ namespace {
         }
 
         if (minX > maxX || minY > maxY) {
-            if (g_needsRefinement && !g_gdiPrevPixels.empty()) {
-                auto now = std::chrono::steady_clock::now();
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastMotionTime).count();
-                if (elapsedMs >= 150) {
-                    g_needsRefinement = false;
-                    return EncodeRefinementFrame(g_gdiPrevPixels.data(), g_gdiWidth, g_gdiHeight, outBuffer, outX, outY, outWidth, outHeight);
-                }
-            }
-            return false;
+            return TryEncodePendingRefinement(
+                g_gdiPrevPixels.data(), g_gdiWidth, g_gdiHeight,
+                outBuffer, outX, outY, outWidth, outHeight
+            );
         }
-
-        // Màn hình có chuyển động: Đánh dấu cần làm nét (Progressive Refinement) khi dừng
-        g_needsRefinement = true;
-        g_lastMotionTime = std::chrono::steady_clock::now();
 
         int alignedX = minX & ~1;
         int alignedY = minY & ~1;
@@ -673,6 +785,8 @@ namespace {
 
         int changedArea = outWidth * outHeight;
         CompressionConfig cfg = GetCompressionConfig(changedArea, pixelsCount);
+
+        RecordRefinementArea(outX, outY, outWidth, outHeight, cfg.quality);
 
         if (tjCompress2(g_tjCompressor, cropStartPtr, outWidth, pitch, outHeight,
                         TJPF_BGRX, &g_jpegBuf, &g_jpegBufSize,
@@ -699,6 +813,8 @@ namespace ScreenCapture {
 
         Diagnostics::LogEvent("capture_init", "begin");
         g_needsRefinement = false;
+        g_refineBounds = { 0, 0, 0, 0 };
+        g_dxgiRetryFailures = 0;
         g_lastMotionTime = std::chrono::steady_clock::now();
 
         g_tjCompressor = tjInitCompress();
@@ -758,6 +874,8 @@ namespace ScreenCapture {
         if (!g_isInitialized) return;
 
         g_needsRefinement = false;
+        g_refineBounds = { 0, 0, 0, 0 };
+        g_dxgiRetryFailures = 0;
 
         CleanupDxgi();
         CleanupGdi();
@@ -777,9 +895,9 @@ namespace ScreenCapture {
     }
 
     void SetVideoConfig(uint8_t /*qualityPreset*/, uint8_t /*targetFps*/) {
-        // Giữ chất lượng BALANCED (65), chạy mục tiêu 60 FPS để kiểm thử tải cao.
+        // Khóa ổn định mức BALANCED (65) & 30 FPS để tránh quá tải nhiệt/băng thông khi chạy lâu.
         g_qualityPreset.store(Protocol::QUALITY_BALANCED, std::memory_order_release);
-        g_targetFps.store(60, std::memory_order_release);
+        g_targetFps.store(30, std::memory_order_release);
     }
 
     uint8_t GetQualityPreset() {
@@ -787,7 +905,7 @@ namespace ScreenCapture {
     }
 
     uint8_t GetTargetFps() {
-        return 60;
+        return 30;
     }
 
     const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight) {
@@ -818,5 +936,9 @@ namespace ScreenCapture {
         outWidth = 0;
         outHeight = 0;
         return nullptr;
+    }
+
+    bool IsUsingDxgi() {
+        return g_isInitialized && g_useDxgi && (g_dxgiDupl != nullptr);
     }
 }

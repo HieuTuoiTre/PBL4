@@ -27,4 +27,7 @@ namespace ScreenCapture {
 
     // 7. Lấy con trỏ đệm pixel 32-bit BGRX thô (dùng cho VNC Raw Encoding khi Client không hỗ trợ Tight)
     const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight);
+
+    // 8. Kiểm tra xem ScreenCapture có đang dùng DXGI Desktop Duplication hay GDI fallback
+    bool IsUsingDxgi();
 }

@@ -262,9 +262,9 @@ namespace {
         Crypto::SecureZero(sessionKey, sizeof(sessionKey));
         Crypto::SecureZero(salt, sizeof(salt));
 
-        // 8. Khôi phục SO_RCVTIMEO = 0 (vô hạn) cho luồng nhận điều khiển sau handshake
-        DWORD zeroTimeout = 0;
-        setsockopt(ctrlSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&zeroTimeout, sizeof(zeroTimeout));
+        // 8. Thiết lập timeout nhận Control (8s) để phát hiện mất mạng ngầm khi không còn Heartbeat PING từ Manager
+        DWORD idleTimeoutMs = 8000;
+        setsockopt(ctrlSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&idleTimeoutMs, sizeof(idleTimeoutMs));
         return true;
     }
 

@@ -12,11 +12,39 @@
 #include <vector>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <chrono>
 
 namespace {
     std::atomic<bool> g_isRunning(false);
+    TcpClient* g_controlClientPtr = nullptr;
+    TcpClient* g_audioClientPtr = nullptr;
     std::thread g_controlThread;
     std::thread g_audioThread;
+    std::thread g_heartbeatThread;
+    std::atomic<uint64_t> g_lastControlRxMs(0);
+    std::atomic<bool> g_disconnectNotified(false);
+    std::mutex g_cbMutex;
+    DataReceiver::DisconnectCallback g_onDisconnect;
+
+    constexpr uint64_t HEARTBEAT_INTERVAL_MS = 2000;
+    constexpr uint64_t HEARTBEAT_TIMEOUT_MS  = 7000;
+
+    void NotifyDisconnectOnce(const std::string& reason) {
+        if (!g_isRunning.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!g_disconnectNotified.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        DataReceiver::DisconnectCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(g_cbMutex);
+            cb = g_onDisconnect;
+        }
+        if (cb) {
+            cb(reason);
+        }
+    }
 
     void DispatchControlMessage(Protocol::MessageType type, const char* data, uint32_t size) {
         switch (type) {
@@ -176,6 +204,7 @@ namespace {
                 }
 
                 const char* innerData = (innerHdr.size > 0) ? (const char*)plainPayload.data() : nullptr;
+                g_lastControlRxMs.store(GetTickCount64(), std::memory_order_release);
                 DispatchControlMessage(innerHdr.type, innerData, innerHdr.size);
             } else {
                 // C-3: Chặn hạ cấp gói tin rõ khi phiên đã kích hoạt mã hóa
@@ -183,7 +212,37 @@ namespace {
                     break;
                 }
                 const char* rawData = (hdr.size > 0) ? rawBuf.data() : nullptr;
+                g_lastControlRxMs.store(GetTickCount64(), std::memory_order_release);
                 DispatchControlMessage(hdr.type, rawData, hdr.size);
+            }
+        }
+        if (g_isRunning.load(std::memory_order_acquire)) {
+            NotifyDisconnectOnce("Kênh điều khiển (Port 8080) bị ngắt kết nối.");
+        }
+    }
+
+    void HeartbeatLoop(TcpClient* client) {
+        if (!client) return;
+        uint64_t lastPingSentMs = GetTickCount64();
+
+        while (g_isRunning.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (!g_isRunning.load(std::memory_order_acquire)) break;
+
+            uint64_t now = GetTickCount64();
+            uint64_t lastRx = g_lastControlRxMs.load(std::memory_order_acquire);
+            if (now >= lastRx && (now - lastRx) >= HEARTBEAT_TIMEOUT_MS) {
+                client->Close();
+                NotifyDisconnectOnce("Hết thời gian chờ phản hồi Heartbeat từ máy Client.");
+                break;
+            }
+
+            if (now >= lastPingSentMs && (now - lastPingSentMs) >= HEARTBEAT_INTERVAL_MS) {
+                lastPingSentMs = now;
+                if (!client->SendPacket(Protocol::MSG_PING, nullptr, 0)) {
+                    NotifyDisconnectOnce("Gửi gói kiểm tra kết nối (Heartbeat) thất bại.");
+                    break;
+                }
             }
         }
     }
@@ -209,12 +268,26 @@ namespace {
 }
 
 namespace DataReceiver {
+    void SetDisconnectCallback(DisconnectCallback cb) {
+        std::lock_guard<std::mutex> lock(g_cbMutex);
+        g_onDisconnect = std::move(cb);
+    }
+
     void Start(TcpClient* controlClient, TcpClient* audioClient) {
-        if (g_isRunning) return;
-        g_isRunning = true;
+        if (g_isRunning.load(std::memory_order_acquire)) return;
+        if (g_heartbeatThread.joinable()) g_heartbeatThread.join();
+        if (g_controlThread.joinable()) g_controlThread.join();
+        if (g_audioThread.joinable()) g_audioThread.join();
+
+        g_disconnectNotified.store(false, std::memory_order_release);
+        g_lastControlRxMs.store(GetTickCount64(), std::memory_order_release);
+        g_controlClientPtr = controlClient;
+        g_audioClientPtr = audioClient;
+        g_isRunning.store(true, std::memory_order_release);
 
         if (controlClient) {
             g_controlThread = std::thread(ReceiveControlLoop, controlClient);
+            g_heartbeatThread = std::thread(HeartbeatLoop, controlClient);
         }
         if (audioClient) {
             g_audioThread = std::thread(ReceiveAudioLoop, audioClient);
@@ -222,10 +295,15 @@ namespace DataReceiver {
     }
 
     void Stop() {
-        if (!g_isRunning) return;
-        g_isRunning = false;
+        g_isRunning.store(false, std::memory_order_release);
+        if (g_controlClientPtr) g_controlClientPtr->Close();
+        if (g_audioClientPtr) g_audioClientPtr->Close();
 
+        if (g_heartbeatThread.joinable()) g_heartbeatThread.join();
         if (g_controlThread.joinable()) g_controlThread.join();
         if (g_audioThread.joinable()) g_audioThread.join();
+
+        g_controlClientPtr = nullptr;
+        g_audioClientPtr = nullptr;
     }
 }

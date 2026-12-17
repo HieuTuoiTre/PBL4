@@ -29,6 +29,7 @@ namespace {
         double resampleRatio = 2.0; // inSampleRate / 24000.0
         double resamplePos = 0.0;
         float lastInMono = 0.0f;
+        std::vector<float> inMonoScratch;
 
         void Configure(const WAVEFORMATEX* pwfx) {
             inChannels = pwfx->nChannels;
@@ -56,7 +57,8 @@ namespace {
             int bytesPerFrame = inChannels * (inBitsPerSample / 8);
 
             // 1. Chuyển đổi các frame đầu vào về dạng Mono Float [-1.0f, 1.0f]
-            std::vector<float> inMono(numFrames);
+            inMonoScratch.resize(numFrames);
+            auto& inMono = inMonoScratch;
             if (isSilent || !inBytes) {
                 for (int i = 0; i < numFrames; i++) {
                     inMono[i] = 0.0f;
@@ -179,7 +181,7 @@ namespace AudioCapture {
 
             // 3. Khởi tạo Silent Render Stream để giữ cho xung nhịp phần cứng WASAPI Loopback luôn chạy liên tục
             if (SUCCEEDED(pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&pSilentRenderClient)) && pSilentRenderClient) {
-                if (SUCCEEDED(pSilentRenderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10000000, 0, pwfx, NULL))) {
+                if (SUCCEEDED(pSilentRenderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 4000000, 0, pwfx, NULL))) {
                     if (SUCCEEDED(pSilentRenderClient->GetService(__uuidof(IAudioRenderClient), (void**)&pSilentRenderService)) && pSilentRenderService) {
                         pSilentRenderClient->GetBufferSize(&silentBufferFrameCount);
                         BYTE* pSilentData = NULL;
@@ -191,11 +193,11 @@ namespace AudioCapture {
                 }
             }
 
-            // 4. Khởi tạo WASAPI Loopback Capture
+            // 4. Khởi tạo WASAPI Loopback Capture (buffer 400ms cân bằng độ trễ và độ ổn định driver)
             hr = pCaptureAudioClient->Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                10000000,
+                4000000,
                 0,
                 pwfx,
                 NULL
@@ -236,7 +238,7 @@ namespace AudioCapture {
             pCaptureAudioClient->Start();
 
             std::vector<int16_t> accumPcm;
-            accumPcm.reserve(960 * 4);
+            accumPcm.reserve(960 * 6);
             auto lastCheckDeviceTime = std::chrono::steady_clock::now();
 
             while (isRecording) {
@@ -292,15 +294,20 @@ namespace AudioCapture {
                         pCaptureClient->ReleaseBuffer(numFramesAvailable);
                     }
 
-                    const size_t TARGET_SAMPLES = TARGET_CHUNK_BYTES / sizeof(int16_t);
-                    while (accumPcm.size() >= TARGET_SAMPLES) {
-                        if (callback) {
-                            callback((const char*)accumPcm.data(), (int)TARGET_CHUNK_BYTES);
-                        }
-                        accumPcm.erase(accumPcm.begin(), accumPcm.begin() + TARGET_SAMPLES);
-                    }
-
                     if (FAILED(pCaptureClient->GetNextPacketSize(&packetLength))) break;
+                }
+
+                const size_t TARGET_SAMPLES = TARGET_CHUNK_BYTES / sizeof(int16_t);
+                const size_t MAX_CAPTURE_BACKLOG_SAMPLES = TARGET_SAMPLES * 5; // Tối đa 200ms backlog (tránh cắt nhầm do Sleep(5))
+                if (accumPcm.size() > MAX_CAPTURE_BACKLOG_SAMPLES) {
+                    size_t dropCount = accumPcm.size() - MAX_CAPTURE_BACKLOG_SAMPLES;
+                    accumPcm.erase(accumPcm.begin(), accumPcm.begin() + dropCount);
+                }
+                while (accumPcm.size() >= TARGET_SAMPLES && isRecording) {
+                    if (callback) {
+                        callback((const char*)accumPcm.data(), (int)TARGET_CHUNK_BYTES);
+                    }
+                    accumPcm.erase(accumPcm.begin(), accumPcm.begin() + TARGET_SAMPLES);
                 }
 
                 Sleep(5);

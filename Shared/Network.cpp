@@ -15,13 +15,13 @@ namespace {
 
         // 2. Phân cấp kích thước bộ đệm SO_SNDBUF & SO_RCVBUF theo từng kênh:
         //    - Kênh VNC (5900) & Video stream: 1MB (1024 * 1024) chống nghẽn buffer khi khung hình JPEG lớn ở 30 FPS
-        //    - Kênh Audio (8082, 18082): 64KB (64 * 1024) phát tiếng tức thì, tránh trễ tiếng so với hình
+        //    - Kênh Audio (8082, 18082): 32KB (32 * 1024) đủ mượt khi Wi-Fi burst mà không tích tụ trễ lâu
         //    - Kênh Control (8080, 18080) & khác: 256KB (256 * 1024) đủ lớn cho file transfer và tối ưu chuột/phím
         int bufSize = 256 * 1024;
         if (port == 5900 || port == 18081) {
             bufSize = 2 * 1024 * 1024;
         } else if (port == Protocol::PORT_AUDIO || port == 18082) {
-            bufSize = 64 * 1024;
+            bufSize = 32 * 1024;
         }
         setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char*)&bufSize, sizeof(bufSize));
         setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char*)&bufSize, sizeof(bufSize));
