@@ -487,11 +487,6 @@ namespace ChatWindow {
         return g_unreadCount;
     }
 
-    void ResetUnreadCount() {
-        g_unreadCount = 0;
-        if (g_hParentWnd) InvalidateRect(g_hParentWnd, NULL, FALSE);
-    }
-
     void OnMessageReceived(const Protocol::ChatMessagePayload& msg) {
         if (!g_csInit) {
             InitializeCriticalSection(&g_cs);

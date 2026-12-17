@@ -68,7 +68,6 @@ class TcpServer{
 
         SOCKET GetClientSocket() const { return clientSocket.load(); }
         std::string GetClientIP() const;
-        int GetPort() const { return serverPort; }
 };
 
 //the client (control the machine)

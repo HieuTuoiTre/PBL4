@@ -38,10 +38,5 @@ public:
     // Legacy compatibility: calls FinalizeFile()
     void CloseFile();
 
-    uint32_t GetRunningCrc() const { return runningCrc; }
-    uint32_t GetExpectedCrc() const { return expectedCrc; }
-    uint64_t GetBytesReceived() const { return bytesReceived; }
-    uint64_t GetTotalBytesExpected() const { return totalBytesExpected; }
     bool IsOpen() const { return isFileOpen; }
-    const std::string& GetFinalPath() const { return currentFinalPath; }
 };

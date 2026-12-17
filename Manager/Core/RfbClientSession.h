@@ -11,7 +11,6 @@
 
 namespace RfbClient {
 
-    typedef std::function<void(const std::string& dir, const std::string& type, size_t size, const std::string& desc)> PacketLogCallback;
     using DisconnectCallback = std::function<void(const std::string& reason)>;
 
     void SetDisconnectCallback(DisconnectCallback cb);
@@ -62,11 +61,6 @@ namespace RfbClient {
      * @param incremental 0 for full screen refresh, 1 for dirty/incremental rects.
      */
     void RequestUpdate(bool incremental = true);
-
-    /**
-     * @brief Registers a callback for the Protocol Inspector to log RFB packets in real-time.
-     */
-    void SetPacketLogCallback(PacketLogCallback cb);
 
     /**
      * @brief Sets compatibility mode (Raw Encoding) for generic VNC servers like TightVNC.

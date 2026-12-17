@@ -11,7 +11,6 @@ namespace ChatWindow {
     void Toggle(HWND hParent, TcpClient* client);
     bool IsOpen();
     int GetUnreadCount();
-    void ResetUnreadCount();
 
     void OnMessageReceived(const Protocol::ChatMessagePayload& msg);
 

@@ -501,11 +501,6 @@ namespace {
                 break;
             }
 
-            case Protocol::MSG_VIDEO_CONFIG: {
-                // Đã khóa cứng chất lượng BALANCED & 30 FPS: bỏ qua yêu cầu đổi cấu hình để tránh giật/ForceFullFrame
-                break;
-            }
-
             case Protocol::MSG_FILE_CANCEL: {
                 g_fileTransferCancel = true;
                 g_clientUploadWorker.AbortWrite();
@@ -873,10 +868,6 @@ namespace SessionManager {
         g_overlay.Destroy();
     }
 
-    StatusOverlay& GetOverlay() {
-        return g_overlay;
-    }
-
     void SetExpectedToken(const std::string& token) {
         std::lock_guard<std::mutex> lock(g_tokenMutex);
         g_expectedSessionToken = token;
@@ -930,11 +921,6 @@ namespace SessionManager {
             std::lock_guard<std::mutex> sLock(g_sessionIdMutex);
             g_currentSessionId.clear();
         }
-    }
-
-    std::string GetAuthorizedPeerIP() {
-        std::lock_guard<std::mutex> lock(g_authPeerMutex);
-        return g_authorizedPeerIP;
     }
 
     std::string GetCurrentSessionId() {

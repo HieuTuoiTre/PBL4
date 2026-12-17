@@ -431,14 +431,12 @@ void TestPacketSizeValidation() {
     TEST_ASSERT(Protocol::ValidatePacketSize(Protocol::MSG_AUTH_CHALLENGE, sizeof(Protocol::AuthChallengePayload)), "AuthChallenge size valid");
     TEST_ASSERT(Protocol::ValidatePacketSize(Protocol::MSG_AUTH_REQUEST, sizeof(Protocol::AuthRequestPayload)), "AuthRequest size valid");
     TEST_ASSERT(Protocol::ValidatePacketSize(Protocol::MSG_SPECIAL_ACTION, sizeof(Protocol::SpecialActionPayload)), "SpecialAction valid");
-    TEST_ASSERT(Protocol::ValidatePacketSize(Protocol::MSG_VIDEO_CONFIG, sizeof(Protocol::VideoConfigPayload)), "VideoConfig valid");
 
     // 2. Invalid packet sizes for fixed-size messages
     TEST_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_PING, 10), "MSG_PING with non-zero size must fail");
     TEST_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_AUTH_CHALLENGE, 8), "AuthChallenge with wrong size must fail");
     TEST_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_AUTH_REQUEST, 10), "AuthRequest with wrong size must fail");
     TEST_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_SPECIAL_ACTION, 5), "SpecialAction with wrong size must fail");
-    TEST_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_VIDEO_CONFIG, 1), "VideoConfig with wrong size must fail");
 
     // 3. Unknown message types
     TEST_ASSERT(!Protocol::ValidatePacketSize((Protocol::MessageType)255, 0), "Unknown message type must fail");

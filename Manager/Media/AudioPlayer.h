@@ -20,9 +20,5 @@ namespace AudioPlayer {
 
     float GetVolume();
 
-    void IncreaseVolume();
-
-    void DecreaseVolume();
-
     void Cleanup();
 }

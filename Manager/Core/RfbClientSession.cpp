@@ -5,7 +5,6 @@
 #include <thread>
 #include <vector>
 #include <chrono>
-#include <sstream>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
@@ -134,22 +133,14 @@ namespace {
     int g_serverHeight = 1080;
     std::string g_serverDesktopName = "Remote VNC Desktop";
 
-    RfbClient::PacketLogCallback g_logCallback = nullptr;
-
     // TigerVNC CConnection State Machine (§7 RFC 6143)
     std::atomic<Rfb::RfbState> g_state(Rfb::RFBSTATE_UNINITIALISED);
 
     // Chế độ tương thích (Raw Encoding) cho TightVNC / UltraVNC
     std::atomic<bool> g_compatibilityMode(false);
 
-    inline void LogPacket(const std::string&, const std::string&, size_t, const std::string&) {}
-
     void SetState(Rfb::RfbState newState) {
-        Rfb::RfbState oldState = g_state.exchange(newState, std::memory_order_acq_rel);
-        if (oldState != newState) {
-            LogPacket("STATE", Rfb::RfbStateToString(newState), 0,
-                      std::string("Chuyển trạng thái: ") + Rfb::RfbStateToString(oldState) + " -> " + Rfb::RfbStateToString(newState));
-        }
+        g_state.store(newState, std::memory_order_release);
     }
 
     bool PerformClientHandshake(std::string& outError) {
@@ -163,7 +154,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("RECV", "ProtocolVersion", 12, std::string(serverVer, 12));
 
         // 2. Gửi lại ProtocolVersion chuẩn RFB 003.008\n
         if (!g_client.SendRaw(Rfb::VERSION_3_8_STRING, (int)Rfb::VERSION_STRING_LENGTH)) {
@@ -171,7 +161,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "ProtocolVersion", 12, "RFB 003.008\\n");
 
         // State: RFBSTATE_SECURITY_TYPES (§7.1.2)
         SetState(Rfb::RFBSTATE_SECURITY_TYPES);
@@ -226,10 +215,6 @@ namespace {
             return false;
         }
 
-        std::stringstream ssSec;
-        ssSec << "Server hỗ trợ " << (int)numSecTypes << " kiểu bảo mật. Chọn None (1)";
-        LogPacket("RECV", "SecurityTypes", 1 + numSecTypes, ssSec.str());
-
         // Chọn kiểu bảo mật None (1)
         uint8_t chosenSec = (uint8_t)Rfb::SECURITY_NONE;
         if (!g_client.SendRaw((const char*)&chosenSec, 1)) {
@@ -237,7 +222,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "SecurityChoice", 1, "Chọn SECURITY_NONE (1)");
 
         // State: RFBSTATE_SECURITY (§7.1.3)
         SetState(Rfb::RFBSTATE_SECURITY);
@@ -265,7 +249,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("RECV", "SecurityResult", 4, "Xác thực thành công (OK 0)");
 
         // State: RFBSTATE_INITIALISATION (§7.3)
         SetState(Rfb::RFBSTATE_INITIALISATION);
@@ -278,7 +261,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "ClientInit", 1, "sharedFlag = 1 (Chia sẻ phiên)");
 
         // 6. Nhận ServerInit Header (24 bytes)
         Rfb::RfbServerInitHeader sInit;
@@ -308,26 +290,18 @@ namespace {
             g_serverDesktopName = nameBuf.data();
         }
 
-        std::stringstream ssInit;
-        ssInit << "Độ phân giải: " << g_serverWidth << "x" << g_serverHeight 
-               << ", Tên: '" << g_serverDesktopName << "'";
-        LogPacket("RECV", "ServerInit", sizeof(sInit) + nameLen, ssInit.str());
-
         // 7. Gửi SetEncodings
         std::vector<int32_t> encodings;
-        std::string encDesc;
         if (g_compatibilityMode.load(std::memory_order_acquire)) {
             // Chế độ tương thích tuyệt đối cho TightVNC, UltraVNC, RealVNC (Raw + DesktopSize)
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
-            encDesc = "Chế độ tương thích TightVNC: Raw (0), DesktopSize (-223)";
         } else {
             // Chế độ hiệu năng cao TurboJPEG cho PBL4 Client và TigerVNC (Q65 tiết kiệm băng thông)
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_TIGHT));
             encodings.push_back((int32_t)htonl((uint32_t)(Rfb::ENCODING_JPEG_QUALITY_0 + 6)));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
-            encDesc = "Hỗ trợ Tight/JPEG (Q65 tiết kiệm băng thông), Raw, DesktopSize";
         }
 
         uint16_t numEnc = (uint16_t)encodings.size();
@@ -345,7 +319,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "SetEncodings", encPacket.size(), encDesc);
 
         // State: RFBSTATE_NORMAL (§7.5 & §7.6)
         SetState(Rfb::RFBSTATE_NORMAL);
@@ -411,9 +384,6 @@ namespace {
                             // Cập nhật lại kích thước desktop nếu server thay đổi độ phân giải
                             g_serverWidth = (int)rw;
                             g_serverHeight = (int)rh;
-                            std::stringstream ss;
-                            ss << "Kích thước Desktop cập nhật: " << rw << "x" << rh;
-                            LogPacket("RECV", "DesktopSize", 0, ss.str());
                         } else if (enc == Rfb::ENCODING_TIGHT) {
                             // Đọc 1 byte Compression Control
                             uint8_t compCtrl = 0;
@@ -433,10 +403,6 @@ namespace {
                                 rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
                                 rect.solidColor = color;
                                 update.rects.push_back(std::move(rect));
-
-                                std::stringstream ss;
-                                ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/Fill Solid Color";
-                                LogPacket("RECV", "FramebufferUpdate", 3, ss.str());
                             } else if ((compCtrl & 0xF0) == 0x90) {
                                 // Tight JPEG (compCtrl 0x90)
                                 uint32_t jpegLen = 0;
@@ -465,17 +431,9 @@ namespace {
                                     rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
                                     rect.data.assign(jpegBuf.begin(), jpegBuf.begin() + jpegLen);
                                     update.rects.push_back(std::move(rect));
-
-                                    std::stringstream ss;
-                                    ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/JPEG " << (jpegLen / 1024) << "KB";
-                                    LogPacket("RECV", "FramebufferUpdate", jpegLen, ss.str());
                                 }
                             } else {
                                 // Server đang gửi định dạng nén zlib/palette (TightVNC)
-                                std::stringstream ss;
-                                ss << "Server gửi nén zlib (compCtrl=0x" << std::hex << (int)compCtrl << "). "
-                                   << "Hãy tích chọn 'Tương thích TightVNC (Raw)' khi kết nối!";
-                                LogPacket("WARN", "TightZlibUnsupported", 1, ss.str());
                                 return;
                             }
                         } else if (enc == Rfb::ENCODING_RAW) {
@@ -492,10 +450,6 @@ namespace {
                             rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
                             rect.data = std::move(rawPixels);
                             update.rects.push_back(std::move(rect));
-
-                            std::stringstream ss;
-                            ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Raw " << (rawBytes / 1024) << "KB";
-                            LogPacket("RECV", "FramebufferUpdate", rawBytes, ss.str());
                         }
                     }
 
@@ -663,10 +617,6 @@ namespace RfbClient {
         req.height = htons((uint16_t)g_serverHeight);
 
         g_client.SendRaw((const char*)&req, sizeof(req));
-    }
-
-    void SetPacketLogCallback(PacketLogCallback cb) {
-        g_logCallback = cb;
     }
 
     void SetCompatibilityMode(bool enableRawOnly) {

@@ -664,21 +664,8 @@ namespace RfbServer {
         ClearSendQueue();
     }
 
-    bool IsRunning() {
-        return g_isRunning.load(std::memory_order_relaxed);
-    }
-
-    bool IsClientConnected() {
-        return g_isClientConnected.load(std::memory_order_relaxed);
-    }
-
     Rfb::RfbState GetState() {
         return g_state.load(std::memory_order_relaxed);
-    }
-
-    void ForceFullUpdate() {
-        g_forceFull.store(true, std::memory_order_release);
-        g_updateRequests.RequestUpdate();
     }
 
 } // namespace RfbServer

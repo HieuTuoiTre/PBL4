@@ -34,8 +34,6 @@ namespace FileExplorerWindow {
 
     void OnFileError(const std::string& errMsg);
 
-    bool IsTransferActive();
-
     void CancelCurrentTransfer();
 
     void OnConnectionLost();

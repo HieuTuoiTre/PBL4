@@ -105,10 +105,6 @@ namespace TrayIcon {
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
 
-    std::string GetPin() {
-        return g_currentPin;
-    }
-
     void ShowPinNotification() {
         if (!g_isInitialized || !g_hWnd) return;
 

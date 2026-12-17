@@ -99,8 +99,6 @@ namespace InputInjector {
             // Nhấn nhả phím Windows trực tiếp
             keybd_event(VK_LWIN, 0, 0, 0);
             keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
-        } else if (actionType == Protocol::ACTION_LOCK_SCREEN) {
-            LockWorkStation();
         }
     }
 }

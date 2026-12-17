@@ -292,16 +292,6 @@ namespace AudioPlayer {
         return g_volume.load(std::memory_order_acquire);
     }
 
-    void IncreaseVolume() {
-        float cur = g_volume.load(std::memory_order_acquire);
-        g_volume.store((std::min)(3.0f, cur + 0.1f), std::memory_order_release);
-    }
-
-    void DecreaseVolume() {
-        float cur = g_volume.load(std::memory_order_acquire);
-        g_volume.store((std::max)(0.0f, cur - 0.1f), std::memory_order_release);
-    }
-
     void Cleanup() {
         if (!g_csInitialized) return;
         EnterCriticalSection(&g_audioCs);

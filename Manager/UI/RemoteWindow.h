@@ -19,10 +19,6 @@ namespace RemoteWindow {
 
     void PresentFrame();
 
-    bool IsFullscreen();
-
-    void ToggleFullscreen();
-
     void SetReconnectCallbacks(std::function<void()> onStartReconnect, std::function<void()> onCancelSession);
 
     void NotifyConnectionLost();
@@ -32,8 +28,6 @@ namespace RemoteWindow {
     void NotifyReconnectSuccess(int newWidth, int newHeight);
 
     void NotifyReconnectFailed(const std::string& errorMessage);
-
-    bool IsReconnecting();
 
     void Cleanup();
 }

@@ -6,7 +6,7 @@
 #include <sstream>
 
 FileWorker::FileWorker()
-    : fileSize(0), writeRunningCrc(0), writeExpectedCrc(0),
+    : writeRunningCrc(0), writeExpectedCrc(0),
       writeBytesReceived(0), writeTotalExpected(0), isWriting(false) {
 }
 
@@ -26,7 +26,6 @@ bool FileWorker::OpenFileForRead(const std::string& filePath) {
         return false;
     }
 
-    fileSize = static_cast<uint64_t>(fileReadStream.tellg());
     fileReadStream.seekg(0, std::ios::beg);
     return true;
 }
@@ -48,7 +47,6 @@ void FileWorker::CloseFile() {
     if (fileReadStream.is_open()) {
         fileReadStream.close();
     }
-    fileSize = 0;
 }
 
 bool FileWorker::OpenFileForWrite(const std::string& savePath, uint64_t expectedSize, uint32_t expectedCrc) {

@@ -1903,10 +1903,6 @@ namespace FileExplorerWindow {
         ReportTransferError(errMsg);
     }
 
-    bool IsTransferActive() {
-        return g_transferActive.load();
-    }
-
     void CancelCurrentTransfer() {
         g_transferCancelled = true;
         g_transferActive = false;

@@ -1900,18 +1900,4 @@ namespace RemoteWindow {
             delete errCopy;
         }
     }
-
-    bool IsReconnecting() {
-        return g_isReconnecting.load(std::memory_order_acquire);
-    }
-
-    bool IsFullscreen() {
-        return g_isFullscreen;
-    }
-
-    void ToggleFullscreen() {
-        if (g_hwnd) {
-            ToggleFullscreenInternal(g_hwnd);
-        }
-    }
 }

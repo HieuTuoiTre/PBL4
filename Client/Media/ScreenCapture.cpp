@@ -23,8 +23,6 @@ namespace {
     // ==========================================
     // CỐ ĐỊNH CHẤT LƯỢNG MỨC VỪA PHẢI (BALANCED) & TIẾT KIỆM BĂNG THÔNG
     // ==========================================
-    std::atomic<uint8_t> g_qualityPreset(Protocol::QUALITY_BALANCED);
-    std::atomic<uint8_t> g_targetFps(30);
     std::atomic<bool> g_forceFullFrame(false);
     bool g_needsRefinement = false;
     RECT g_refineBounds = { 0, 0, 0, 0 };
@@ -35,29 +33,18 @@ namespace {
         int subsamp;
     };
 
-    // Mức nén chuẩn cân bằng tối ưu: Chất lượng 65, lấy mẫu màu TJSAMP_420 (YUV 4:2:0)
-    // Giữ hình ảnh và văn bản rõ nét, đồng thời tiết kiệm tối đa băng thông mạng (~1.5-2.5 Mbps ở 30 FPS)
+    // Mức nén chuẩn cân bằng tối ưu theo tỷ lệ vùng thay đổi (TJSAMP_420)
+    // Giữ hình ảnh và văn bản rõ nét, đồng thời tiết kiệm băng thông mạng
     CompressionConfig GetCompressionConfig(int changedArea, int totalPixels) {
-        uint8_t preset = g_qualityPreset.load(std::memory_order_acquire);
-        switch (preset) {
-            case Protocol::QUALITY_LOW:
-                return { 45, TJSAMP_420 };
-            case Protocol::QUALITY_HIGH:
-                return { 80, TJSAMP_420 };
-            case Protocol::QUALITY_BALANCED:
-            case Protocol::QUALITY_AUTO:
-            default: {
-                const double changeRatio = (totalPixels > 0)
-                    ? static_cast<double>(changedArea) / static_cast<double>(totalPixels)
-                    : 1.0;
-                // Khi vùng thay đổi lớn (cuộn trang/toàn màn hình), tạm hạ JPEG xuống Q28 để giữ mượt,
-                // sau đó Progressive Refinement sẽ tự làm nét lại Q70 khi dừng chuyển động 150ms.
-                if (changeRatio >= 0.45) return { 28, TJSAMP_420 };
-                if (changeRatio >= 0.25) return { 45, TJSAMP_420 };
-                if (changeRatio >= 0.10) return { 55, TJSAMP_420 };
-                return { 65, TJSAMP_420 };
-            }
-        }
+        const double changeRatio = (totalPixels > 0)
+            ? static_cast<double>(changedArea) / static_cast<double>(totalPixels)
+            : 1.0;
+        // Khi vùng thay đổi lớn (cuộn trang/toàn màn hình), tạm hạ JPEG xuống Q28 để giữ mượt,
+        // sau đó Progressive Refinement sẽ tự làm nét lại Q70 khi dừng chuyển động 150ms.
+        if (changeRatio >= 0.45) return { 28, TJSAMP_420 };
+        if (changeRatio >= 0.25) return { 45, TJSAMP_420 };
+        if (changeRatio >= 0.10) return { 55, TJSAMP_420 };
+        return { 65, TJSAMP_420 };
     }
 
     // Nén vùng màn hình cần tinh chỉnh (Progressive Refinement) khi người dùng dừng chuyển động
@@ -862,10 +849,6 @@ namespace ScreenCapture {
         }
     }
 
-    void ReportSendTime(double sendTimeMs) {
-        // Dự trữ nếu sau này cần phân tích độ trễ
-    }
-
     void ForceFullFrame() {
         g_forceFullFrame.store(true, std::memory_order_release);
     }
@@ -892,20 +875,6 @@ namespace ScreenCapture {
         }
 
         g_isInitialized = false;
-    }
-
-    void SetVideoConfig(uint8_t /*qualityPreset*/, uint8_t /*targetFps*/) {
-        // Khóa ổn định mức BALANCED (65) & 30 FPS để tránh quá tải nhiệt/băng thông khi chạy lâu.
-        g_qualityPreset.store(Protocol::QUALITY_BALANCED, std::memory_order_release);
-        g_targetFps.store(30, std::memory_order_release);
-    }
-
-    uint8_t GetQualityPreset() {
-        return Protocol::QUALITY_BALANCED;
-    }
-
-    uint8_t GetTargetFps() {
-        return 30;
     }
 
     const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight) {

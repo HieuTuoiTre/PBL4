@@ -31,14 +31,11 @@ namespace RemoteWindow {
     void UpdateFrame(const Protocol::VideoDeltaHeader&, const char*, int) {}
     void UpdateRawFrame(int, int, int, int, const uint32_t*, bool) {}
     void PresentFrame() {}
-    bool IsFullscreen() { return false; }
-    void ToggleFullscreen() {}
     void SetReconnectCallbacks(std::function<void()>, std::function<void()>) {}
     void NotifyConnectionLost() {}
     void NotifyReconnectProgress(int, int) {}
     void NotifyReconnectSuccess(int, int) {}
     void NotifyReconnectFailed(const std::string&) {}
-    bool IsReconnecting() { return false; }
     void Cleanup() {}
 }
 
@@ -55,7 +52,6 @@ namespace FileExplorerWindow {
     void OnFileEndPayload(const Protocol::FileEndPayload&) {}
     void OnFileCancel() {}
     void OnFileError(const std::string&) {}
-    bool IsTransferActive() { return false; }
     void CancelCurrentTransfer() {}
     void OnConnectionLost() {}
 }
@@ -72,7 +68,6 @@ namespace ChatWindow {
     void Toggle(HWND, TcpClient*) {}
     bool IsOpen() { return false; }
     int GetUnreadCount() { return 0; }
-    void ResetUnreadCount() {}
     void OnMessageReceived(const Protocol::ChatMessagePayload&) {}
     void Cleanup() {}
 }
@@ -84,8 +79,6 @@ namespace AudioPlayer {
     bool IsMuted() { return false; }
     void SetVolume(float) {}
     float GetVolume() { return 1.0f; }
-    void IncreaseVolume() {}
-    void DecreaseVolume() {}
     void Cleanup() {}
 }
 

@@ -241,7 +241,7 @@ void TestControlEnvelope() {
     // 2. Struct-payload message: MSG_SPECIAL_ACTION
     {
         Protocol::SpecialActionPayload actPayload;
-        actPayload.actionType = Protocol::ACTION_CTRL_ALT_DEL;
+        actPayload.actionType = Protocol::ACTION_WIN_KEY;
 
         std::vector<uint8_t> cipher;
         bool ok = ControlEnvelope::WrapPacket(sessionKey, Protocol::MSG_SPECIAL_ACTION,
@@ -260,7 +260,7 @@ void TestControlEnvelope() {
 
         Protocol::SpecialActionPayload unpacked;
         memcpy(&unpacked, innerPayload.data(), sizeof(unpacked));
-        TEST_ASSERT(unpacked.actionType == Protocol::ACTION_CTRL_ALT_DEL, "actionType mismatch");
+        TEST_ASSERT(unpacked.actionType == Protocol::ACTION_WIN_KEY, "actionType mismatch");
     }
 
     // 3. String-payload message: MSG_CHAT_MESSAGE
