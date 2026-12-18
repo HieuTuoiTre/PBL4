@@ -8,6 +8,5 @@ namespace TrayIcon {
     void Cleanup();
     HWND GetHwnd();
     void SetPin(const std::string& pin);
-    std::string GetPin();
     void ShowPinNotification();
 }

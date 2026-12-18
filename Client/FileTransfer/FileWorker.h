@@ -9,7 +9,6 @@ class FileWorker {
 private:
     std::ifstream fileReadStream;
     std::ofstream fileWriteStream;
-    uint64_t fileSize = 0;
 
     std::string currentWriteFinal;
     std::string currentWritePart;
@@ -36,7 +35,6 @@ public:
     int ReadNextChunk(char* buffer, int maxChunkSize);
     bool IsEOF();
     void CloseFile();
-    uint64_t GetFileSize() const { return fileSize; }
 
     // Write interface (for receiving uploads)
     bool OpenFileForWrite(const std::string& savePath, uint64_t expectedSize = 0, uint32_t expectedCrc = 0);

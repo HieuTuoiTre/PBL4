@@ -84,7 +84,6 @@ namespace Protocol
         MSG_FILE_CANCEL = 29,
         MSG_FILE_ERROR = 30,
         MSG_SPECIAL_ACTION = 31,
-        MSG_VIDEO_CONFIG = 32,
         MSG_AUTH_CHALLENGE = 33
     };
 
@@ -140,29 +139,14 @@ namespace Protocol
 
     // --- 7. PHÍM TẮT ĐẶC BIỆT ---
     enum SpecialActionType : uint8_t {
-        ACTION_CTRL_ALT_DEL = 1,
-        ACTION_WIN_KEY      = 2,
-        ACTION_LOCK_SCREEN  = 3
+        ACTION_WIN_KEY      = 2
     };
 
     struct SpecialActionPayload {
         uint8_t actionType;
     };
 
-    // --- 8. CẤU HÌNH CHẤT LƯỢNG HÌNH ẢNH DYNAMIC TURBOJPEG ---
-    enum VideoQualityPreset : uint8_t {
-        QUALITY_AUTO     = 0,
-        QUALITY_LOW      = 1,
-        QUALITY_BALANCED = 2,
-        QUALITY_HIGH     = 3
-    };
-
-    struct VideoConfigPayload {
-        uint8_t qualityPreset;
-        uint8_t targetFps;
-    };
-
-    // --- 9. TRUYỀN TẢI TỆP TIN & TOÀN VẸN DỮ LIỆU (FILE TRANSFER) ---
+    // --- 8. TRUYỀN TẢI TỆP TIN & TOÀN VẸN DỮ LIỆU (FILE TRANSFER) ---
     constexpr uint32_t FILE_CHUNK_SIZE = 64 * 1024;
 
     enum FileTransferStatus : uint8_t {
@@ -261,7 +245,6 @@ namespace Protocol
     static_assert(sizeof(AuthRequestPayload) == 84, "AuthRequestPayload must be 84 bytes");
     static_assert(sizeof(AuthResponsePayload) == 81, "AuthResponsePayload must be 81 bytes");
     static_assert(sizeof(SpecialActionPayload) == 1, "SpecialActionPayload must be 1 byte");
-    static_assert(sizeof(VideoConfigPayload) == 2, "VideoConfigPayload must be 2 bytes");
     static_assert(sizeof(FileBatchStartPayload) == 268, "FileBatchStartPayload must be 268 bytes");
     static_assert(sizeof(FileHeaderPayload) == 529, "FileHeaderPayload must be 529 bytes");
     static_assert(sizeof(FileChunkHeader) == 8, "FileChunkHeader must be 8 bytes");
@@ -307,7 +290,6 @@ namespace Protocol
             case MSG_FILE_CANCEL:
             case MSG_FILE_ERROR:
             case MSG_SPECIAL_ACTION:
-            case MSG_VIDEO_CONFIG:
                 return true;
             default:
                 return false;
@@ -338,9 +320,6 @@ namespace Protocol
 
             case MSG_SPECIAL_ACTION:
                 return (size == sizeof(SpecialActionPayload));
-
-            case MSG_VIDEO_CONFIG:
-                return (size == sizeof(VideoConfigPayload));
 
             case MSG_SYS_INFO_RESPONSE:
                 return (size == sizeof(SysInfoPayload));

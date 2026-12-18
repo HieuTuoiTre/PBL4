@@ -4,6 +4,8 @@
 #include "../../Shared/Protocol.h"
 
 #include <windows.h>
+#include <functional>
+#include <string>
 
 namespace RemoteWindow {
 
@@ -17,9 +19,15 @@ namespace RemoteWindow {
 
     void PresentFrame();
 
-    bool IsFullscreen();
+    void SetReconnectCallbacks(std::function<void()> onStartReconnect, std::function<void()> onCancelSession);
 
-    void ToggleFullscreen();
+    void NotifyConnectionLost();
+
+    void NotifyReconnectProgress(int attempt, int maxAttempts);
+
+    void NotifyReconnectSuccess(int newWidth, int newHeight);
+
+    void NotifyReconnectFailed(const std::string& errorMessage);
 
     void Cleanup();
 }

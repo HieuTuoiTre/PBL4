@@ -8,15 +8,40 @@
  * @see <X11/keysymdef.h>
  */
 inline WPARAM KeySymToWinVk(uint32_t keysym) {
-    // 1. Standard ASCII Printable Range (0x0020 - 0x007E)
-    if (keysym >= 0x0020 && keysym <= 0x007E) {
-        if (keysym >= 'a' && keysym <= 'z') {
-            return (WPARAM)(keysym - 'a' + 'A');
-        }
+    // Letters and digits map directly to their Windows virtual-key values.
+    if (keysym >= 'a' && keysym <= 'z') return (WPARAM)(keysym - 'a' + 'A');
+    if ((keysym >= 'A' && keysym <= 'Z') || (keysym >= '0' && keysym <= '9')) {
         return (WPARAM)keysym;
     }
+    if (keysym == ' ') return VK_SPACE;
 
-    // 2. Special / Function Keys (X11 0xFF00 - 0xFFFF)
+    // RFB sends ASCII KeySyms; punctuation must be translated to Windows OEM VKs.
+    switch (keysym) {
+        case ',': case '<': return VK_OEM_COMMA;
+        case '.': case '>': return VK_OEM_PERIOD;
+        case ';': case ':': return VK_OEM_1;
+        case '/': case '?': return VK_OEM_2;
+        case '`': case '~': return VK_OEM_3;
+        case '[': case '{': return VK_OEM_4;
+        case '\\': case '|': return VK_OEM_5;
+        case ']': case '}': return VK_OEM_6;
+        case '\'': case '"': return VK_OEM_7;
+        case '-': case '_': return VK_OEM_MINUS;
+        case '=': case '+': return VK_OEM_PLUS;
+        case '!': return '1';
+        case '@': return '2';
+        case '#': return '3';
+        case '$': return '4';
+        case '%': return '5';
+        case '^': return '6';
+        case '&': return '7';
+        case '*': return '8';
+        case '(': return '9';
+        case ')': return '0';
+        default: break;
+    }
+
+    // Special / Function Keys (X11 0xFF00 - 0xFFFF)
     switch (keysym) {
         case 0xFF08: return VK_BACK;
         case 0xFF09: return VK_TAB;
@@ -76,6 +101,23 @@ inline uint32_t WinVkToKeySym(WPARAM vk, bool isShiftDown) {
     }
     if (vk >= '0' && vk <= '9') {
         return (uint32_t)vk;
+    }
+
+    // Map OEM punctuation to its logical ASCII KeySym. Shift is sent as its
+    // own RFB key event, but returning the shifted symbol also round-trips to
+    // the same OEM key on the receiving Windows host.
+    switch (vk) {
+        case VK_OEM_COMMA:  return isShiftDown ? '<' : ',';
+        case VK_OEM_PERIOD: return isShiftDown ? '>' : '.';
+        case VK_OEM_1:      return isShiftDown ? ':' : ';';
+        case VK_OEM_2:      return isShiftDown ? '?' : '/';
+        case VK_OEM_3:      return isShiftDown ? '~' : '`';
+        case VK_OEM_4:      return isShiftDown ? '{' : '[';
+        case VK_OEM_5:      return isShiftDown ? '|' : '\\';
+        case VK_OEM_6:      return isShiftDown ? '}' : ']';
+        case VK_OEM_7:      return isShiftDown ? '"' : '\'';
+        case VK_OEM_MINUS:  return isShiftDown ? '_' : '-';
+        case VK_OEM_PLUS:   return isShiftDown ? '+' : '=';
     }
 
     switch (vk) {

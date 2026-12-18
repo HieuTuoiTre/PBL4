@@ -142,11 +142,14 @@ namespace Rfb {
     /**
      * @brief Builds a Tight/JPEG Rectangle payload for standard VNC viewers.
      */
-    inline std::vector<char> BuildTightJpegRectangle(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const char* jpegData, size_t jpegLen) {
+    inline bool BuildTightJpegRectangle(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                        const char* jpegData, size_t jpegLen,
+                                        std::vector<char>& buf) {
         if (!jpegData || jpegLen == 0 || jpegLen >= 4194304) {
-            return {};
+            buf.clear();
+            return false;
         }
-        std::vector<char> buf;
+        buf.clear();
         buf.reserve(sizeof(RfbRectangleHeader) + 4 + jpegLen);
 
         RfbRectangleHeader rh;
@@ -175,6 +178,13 @@ namespace Rfb {
         }
 
         buf.insert(buf.end(), jpegData, jpegData + jpegLen);
+        return true;
+    }
+
+    inline std::vector<char> BuildTightJpegRectangle(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                                     const char* jpegData, size_t jpegLen) {
+        std::vector<char> buf;
+        if (!BuildTightJpegRectangle(x, y, w, h, jpegData, jpegLen, buf)) return {};
         return buf;
     }
 
@@ -182,11 +192,15 @@ namespace Rfb {
      * @brief Builds a Raw Rectangle payload (RFC 6143 §7.7.1, Encoding Type 0)
      *        Used for RealVNC Connect Viewer and any standard VNC client that does not support Tight.
      */
-    inline std::vector<char> BuildRawRectangle(
+    inline bool BuildRawRectangle(
         uint16_t x, uint16_t y, uint16_t w, uint16_t h,
-        const uint32_t* screenPixels, int screenWidth
+        const uint32_t* screenPixels, int screenWidth, std::vector<char>& buf
     ) {
-        std::vector<char> buf;
+        if (!screenPixels || screenWidth <= 0 || w == 0 || h == 0) {
+            buf.clear();
+            return false;
+        }
+        buf.clear();
         size_t pixelBytes = (size_t)w * h * sizeof(uint32_t);
         buf.reserve(sizeof(RfbRectangleHeader) + pixelBytes);
 
@@ -206,6 +220,15 @@ namespace Rfb {
             buf.insert(buf.end(), rowStart, rowStart + (size_t)w * sizeof(uint32_t));
         }
 
+        return true;
+    }
+
+    inline std::vector<char> BuildRawRectangle(
+        uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+        const uint32_t* screenPixels, int screenWidth
+    ) {
+        std::vector<char> buf;
+        if (!BuildRawRectangle(x, y, w, h, screenPixels, screenWidth, buf)) return {};
         return buf;
     }
 

@@ -1,4 +1,5 @@
 #include "ConnectWindow.h"
+#include "UiIcons.h"
 #include "../Core/DiscoveryScanner.h"
 #include "../Core/RfbClientSession.h"
 #include "../../Shared/Utils.h"
@@ -12,6 +13,7 @@
 #include <string>
 #include <algorithm>
 #include <cwchar>
+#include <cmath>
 
 #define WM_CONNECT_RESULT (WM_APP + 201)
 #define WM_CLIENT_UPDATE  (WM_APP + 202)
@@ -69,8 +71,9 @@ namespace {
     bool g_isConnecting = false;
     std::string g_targetIP = "";
     std::string g_connectedIP = "";
-    std::wstring g_statusText = L"Đang tự động quét mạng LAN...";
+    std::wstring g_statusText = L"● Đang tự động quét mạng LAN...";
     int g_statusColorType = 0;
+    float g_dpiScale = 1.0f;
 
     std::vector<ClientDisplayItem> g_discoveredList;
 
@@ -85,6 +88,31 @@ namespace {
         IDC_EDIT_PIN      = 107
     };
 
+    float GetDpiScale(HWND hwnd) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        static PFN_GetDpiForWindow pGetDpiForWindow = (PFN_GetDpiForWindow)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+        UINT dpi = 96;
+        if (pGetDpiForWindow && hwnd) {
+            dpi = pGetDpiForWindow(hwnd);
+        } else {
+            HDC hdc = GetDC(hwnd);
+            if (hdc) {
+                dpi = GetDeviceCaps(hdc, LOGPIXELSY);
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+        if (dpi == 0) dpi = 96;
+        return (float)dpi / 96.0f;
+    }
+
+    inline int SC(float v) {
+        return (int)std::round(v * g_dpiScale);
+    }
+
+    inline float SCF(float v) {
+        return v * g_dpiScale;
+    }
+
     void AddRoundRectPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius) {
         float d = radius * 2.0f;
         if (d > rect.Width) d = rect.Width;
@@ -98,11 +126,11 @@ namespace {
     }
 
     int GetIpPriority(const std::string& ip) {
-        if (ip.rfind("192.168.", 0) == 0 && ip.rfind("192.168.56.", 0) != 0) return 3; // IP LAN thật (Wi-Fi/Ethernet)
-        if (ip.rfind("10.", 0) == 0) return 3;                                          // IP LAN doanh nghiệp
-        if (ip.rfind("172.", 0) == 0) return 3;                                         // IP ZeroTier / LAN trường học
-        if (ip.rfind("192.168.56.", 0) == 0) return 2;                                 // IP VirtualBox
-        if (ip == "127.0.0.1") return 1;                                               // Localhost
+        if (ip.rfind("192.168.", 0) == 0 && ip.rfind("192.168.56.", 0) != 0) return 3;
+        if (ip.rfind("10.", 0) == 0) return 3;
+        if (ip.rfind("172.", 0) == 0) return 3;
+        if (ip.rfind("192.168.56.", 0) == 0) return 2;
+        if (ip == "127.0.0.1") return 1;
         return 0;
     }
 
@@ -110,13 +138,17 @@ namespace {
         g_statusText = text;
         g_statusColorType = colorType;
         if (g_hConnectWnd) {
-
-            RECT rc = { 460, 60, 740, 86 };
+            RECT cr = {};
+            GetClientRect(g_hConnectWnd, &cr);
+            RECT rc = { SC(410.0f), SC(54.0f), cr.right - SC(20.0f), SC(84.0f) };
             InvalidateRect(g_hConnectWnd, &rc, TRUE);
         }
     }
 
     LRESULT CALLBACK HeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        if (uMsg == WM_NCPAINT) {
+            return 0;
+        }
         if (uMsg == WM_ERASEBKGND) {
             HDC hdc = (HDC)wParam;
             RECT rc;
@@ -143,16 +175,17 @@ namespace {
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
-                g.FillRectangle(&whiteBrush, 0, 0, w, h);
+                Gdiplus::SolidBrush headerBg(Gdiplus::Color(255, 248, 250, 252));
+                g.FillRectangle(&headerBg, 0, 0, w, h);
 
-                Gdiplus::Pen botPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
-                g.DrawLine(&botPen, 0.0f, (float)h - 1.0f, (float)w, (float)h - 1.0f);
+                Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                g.DrawLine(&borderPen, 0.0f, 0.0f, (float)w, 0.0f);
+                g.DrawLine(&borderPen, 0.0f, (float)h - 1.0f, (float)w, (float)h - 1.0f);
 
-                Gdiplus::Pen sepPen(Gdiplus::Color(255, 241, 245, 249), 1.0f);
+                Gdiplus::Pen sepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
 
                 Gdiplus::FontFamily ff(L"Segoe UI");
-                Gdiplus::Font fontHeader(&ff, 12.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::Font fontHeader(&ff, SCF(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                 Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 51, 65, 85));
 
                 Gdiplus::StringFormat sf;
@@ -172,13 +205,13 @@ namespace {
                     hdi.cchTextMax = 127;
                     Header_GetItem(hWnd, i, &hdi);
 
-                    Gdiplus::RectF textRc((float)itemRc.left + 8.0f, (float)itemRc.top,
-                                         (float)(itemRc.right - itemRc.left - 12), (float)(itemRc.bottom - itemRc.top));
+                    Gdiplus::RectF textRc((float)itemRc.left + SCF(10.0f), (float)itemRc.top,
+                                         (float)(itemRc.right - itemRc.left) - SCF(14.0f), (float)(itemRc.bottom - itemRc.top));
                     g.DrawString(text, -1, &fontHeader, textRc, &sf, &textBrush);
 
                     if (i < count - 1) {
-                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + 4.0f,
-                                            (float)itemRc.right - 1.0f, (float)itemRc.bottom - 5.0f);
+                        g.DrawLine(&sepPen, (float)itemRc.right - 1.0f, (float)itemRc.top + SCF(5.0f),
+                                            (float)itemRc.right - 1.0f, (float)itemRc.bottom - SCF(5.0f));
                     }
                 }
             }
@@ -212,14 +245,14 @@ namespace {
             }
         } else if (uMsg == WM_SETFOCUS) {
             g_editHasFocus = true;
-            RECT rc = { 40, 392, 260, 434 };
+            RECT rc = { SC(38.0f), SC(402.0f), SC(248.0f), SC(446.0f) };
             InvalidateRect(GetParent(hWnd), &rc, FALSE);
         } else if (uMsg == WM_KILLFOCUS) {
             g_editHasFocus = false;
-            RECT rc = { 40, 392, 260, 434 };
+            RECT rc = { SC(38.0f), SC(402.0f), SC(248.0f), SC(446.0f) };
             InvalidateRect(GetParent(hWnd), &rc, FALSE);
         }
-        return CallWindowProcW(g_oldEditProc, hWnd, uMsg, wParam, lParam);
+        return UiIcons::HandleEditPlaceholder(hWnd, uMsg, wParam, lParam, g_oldEditProc, g_hFontEdit, L"Địa chỉ IP...");
     }
 
     LRESULT CALLBACK PinEditSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -233,14 +266,14 @@ namespace {
             }
         } else if (uMsg == WM_SETFOCUS) {
             g_pinHasFocus = true;
-            RECT rc = { 210, 392, 340, 434 };
+            RECT rc = { SC(254.0f), SC(402.0f), SC(390.0f), SC(446.0f) };
             InvalidateRect(GetParent(hWnd), &rc, FALSE);
         } else if (uMsg == WM_KILLFOCUS) {
             g_pinHasFocus = false;
-            RECT rc = { 210, 392, 340, 434 };
+            RECT rc = { SC(254.0f), SC(402.0f), SC(390.0f), SC(446.0f) };
             InvalidateRect(GetParent(hWnd), &rc, FALSE);
         }
-        return CallWindowProcW(g_oldPinEditProc, hWnd, uMsg, wParam, lParam);
+        return UiIcons::HandleEditPlaceholder(hWnd, uMsg, wParam, lParam, g_oldPinEditProc, g_hFontEdit, L"Mã PIN");
     }
 
     void RefreshListViewUI() {
@@ -285,7 +318,6 @@ namespace {
         if (newSelIdx != -1) {
             ListView_SetItemState(g_hListClients, newSelIdx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         } else if (!g_discoveredList.empty() && curSel == -1) {
-
             ListView_SetItemState(g_hListClients, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         }
 
@@ -312,7 +344,7 @@ namespace {
         size_t start = ws.find_first_not_of(L" \t\r\n");
         size_t end = ws.find_last_not_of(L" \t\r\n");
         if (start == std::wstring::npos) {
-            SetStatus(L"⚠ Vui lòng chọn 1 máy hoặc nhập địa chỉ IP!", 2);
+            SetStatus(L"! Vui lòng chọn 1 máy hoặc nhập địa chỉ IP", 2);
             SetFocus(g_hEditIp);
             return;
         }
@@ -325,7 +357,7 @@ namespace {
         size_t pstart = pinWs.find_first_not_of(L" \t\r\n");
         size_t pend = pinWs.find_last_not_of(L" \t\r\n");
         if (pstart == std::wstring::npos) {
-            SetStatus(L"⚠ Vui lòng nhập Mã PIN kết nối từ máy Client!", 2);
+            SetStatus(L"! Vui lòng nhập Mã PIN từ máy Client", 2);
             SetFocus(g_hEditPin);
             return;
         }
@@ -346,7 +378,7 @@ namespace {
         EnableWindow(g_hListClients, FALSE);
         if (g_hChkCompat) EnableWindow(g_hChkCompat, FALSE);
 
-        SetStatus(L"⏳ Đang kết nối tới " + trimmed + L"...", 1);
+        SetStatus(L"● Đang kết nối tới " + trimmed + L"...", 1);
 
         std::thread([hwnd, ipStr]() {
             std::string err;
@@ -372,106 +404,58 @@ namespace {
         }
     }
 
-    void DrawNetworkBannerIcon(Gdiplus::Graphics& g, float x, float y) {
-
-        Gdiplus::RectF hostScr(x + 12.0f, y, 22.0f, 15.0f);
-        Gdiplus::GraphicsPath hostPath;
-        AddRoundRectPath(hostPath, hostScr, 2.0f);
-        Gdiplus::SolidBrush blueFill(Gdiplus::Color(255, 37, 99, 235));
-        Gdiplus::Pen bluePen(Gdiplus::Color(255, 29, 78, 216), 1.2f);
-        g.FillPath(&blueFill, &hostPath);
-        g.DrawPath(&bluePen, &hostPath);
-
-        Gdiplus::SolidBrush glowFill(Gdiplus::Color(255, 147, 197, 253));
-        Gdiplus::RectF innerScr(x + 15.0f, y + 3.0f, 16.0f, 7.0f);
-        g.FillRectangle(&glowFill, innerScr);
-
-        Gdiplus::Pen slatePen(Gdiplus::Color(255, 71, 85, 105), 1.5f);
-        g.DrawLine(&slatePen, x + 23.0f, y + 15.0f, x + 23.0f, y + 19.0f);
-        g.DrawLine(&slatePen, x + 18.0f, y + 19.0f, x + 28.0f, y + 19.0f);
-
-        Gdiplus::Pen busPen(Gdiplus::Color(255, 148, 163, 184), 1.5f);
-        g.DrawLine(&busPen, x + 23.0f, y + 19.0f, x + 23.0f, y + 25.0f);
-
-        g.DrawLine(&busPen, x + 6.0f, y + 25.0f, x + 40.0f, y + 25.0f);
-
-        float drops[3] = { x + 8.0f, x + 23.0f, x + 38.0f };
-        for (int i = 0; i < 3; i++) {
-            g.DrawLine(&busPen, drops[i], y + 25.0f, drops[i], y + 30.0f);
-            Gdiplus::RectF nodeRect(drops[i] - 5.0f, y + 30.0f, 10.0f, 8.0f);
-            Gdiplus::SolidBrush nodeFill(Gdiplus::Color(255, 59, 130, 246));
-            Gdiplus::Pen nodePen(Gdiplus::Color(255, 71, 85, 105), 1.0f);
-            g.FillRectangle(&nodeFill, nodeRect);
-            g.DrawRectangle(&nodePen, nodeRect);
-            g.DrawLine(&nodePen, drops[i] - 3.0f, y + 38.0f, drops[i] + 3.0f, y + 38.0f);
-        }
-    }
-
-    void DrawMonitorRowIcon(Gdiplus::Graphics& g, float x, float y) {
-        Gdiplus::RectF scr(x, y, 18.0f, 13.0f);
-        Gdiplus::GraphicsPath scrPath;
-        AddRoundRectPath(scrPath, scr, 1.5f);
-        Gdiplus::Pen pen(Gdiplus::Color(255, 51, 65, 85), 1.4f);
-        Gdiplus::SolidBrush scrBg(Gdiplus::Color(255, 255, 255, 255));
-        g.FillPath(&scrBg, &scrPath);
-        g.DrawPath(&pen, &scrPath);
-
-        g.DrawLine(&pen, x + 9.0f, y + 13.0f, x + 9.0f, y + 16.0f);
-        g.DrawLine(&pen, x + 4.5f, y + 16.0f, x + 13.5f, y + 16.0f);
-    }
-
     void DrawStatusBadgePill(Gdiplus::Graphics& g, const Gdiplus::RectF& cellRect, int statusType, const std::wstring& text) {
-        float pillH = 26.0f;
+        float pillH = SCF(26.0f);
         float pillY = cellRect.Y + (cellRect.Height - pillH) / 2.0f;
-        float pillX = cellRect.X + 6.0f;
+        float pillX = cellRect.X + SCF(10.0f);
 
         Gdiplus::Color bgColor, borderColor, dotColor, textColor;
-        float pillW = 126.0f;
+        float pillW = SCF(130.0f);
 
         if (statusType == 0) {
             bgColor = Gdiplus::Color(255, 220, 252, 231);
             borderColor = Gdiplus::Color(255, 187, 247, 208);
             dotColor = Gdiplus::Color(255, 34, 197, 94);
             textColor = Gdiplus::Color(255, 21, 128, 61);
-            pillW = 126.0f;
+            pillW = SCF(130.0f);
         } else if (statusType == 1) {
             bgColor = Gdiplus::Color(255, 254, 243, 199);
             borderColor = Gdiplus::Color(255, 253, 230, 138);
             dotColor = Gdiplus::Color(255, 245, 158, 11);
             textColor = Gdiplus::Color(255, 180, 83, 9);
-            pillW = 98.0f;
+            pillW = SCF(100.0f);
         } else {
             bgColor = Gdiplus::Color(255, 241, 245, 249);
             borderColor = Gdiplus::Color(255, 226, 232, 240);
             dotColor = Gdiplus::Color(255, 100, 116, 139);
             textColor = Gdiplus::Color(255, 71, 85, 105);
-            pillW = 108.0f;
+            pillW = SCF(110.0f);
         }
 
         Gdiplus::RectF pillRect(pillX, pillY, pillW, pillH);
         Gdiplus::GraphicsPath pillPath;
-        AddRoundRectPath(pillPath, pillRect, 13.0f);
+        AddRoundRectPath(pillPath, pillRect, pillH / 2.0f);
 
         Gdiplus::SolidBrush bgBrush(bgColor);
         Gdiplus::Pen borderPen(borderColor, 1.0f);
         g.FillPath(&bgBrush, &pillPath);
         g.DrawPath(&borderPen, &pillPath);
 
-        float dotSize = 7.0f;
-        float dotX = pillX + 11.0f;
+        float dotSize = SCF(7.0f);
+        float dotX = pillX + SCF(11.0f);
         float dotY = pillY + (pillH - dotSize) / 2.0f;
         Gdiplus::SolidBrush dotBrush(dotColor);
         g.FillEllipse(&dotBrush, dotX, dotY, dotSize, dotSize);
 
         Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::Font font(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font(&ff, SCF(12.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::SolidBrush textBrush(textColor);
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-        Gdiplus::RectF textRect(dotX + dotSize + 6.0f, pillY, pillW - dotSize - 16.0f, pillH);
+        Gdiplus::RectF textRect(dotX + dotSize + SCF(6.0f), pillY, pillW - dotSize - SCF(18.0f), pillH);
         g.DrawString(text.c_str(), -1, &font, textRect, &sf, &textBrush);
     }
 
@@ -481,21 +465,26 @@ namespace {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
         RECT r = dis->rcItem;
-        Gdiplus::RectF rf((float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top));
+        Gdiplus::RectF outer((float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top));
+        Gdiplus::Color parentBg = (dis->CtlID == IDC_BTN_SCAN)
+            ? Gdiplus::Color(255, 241, 245, 249)
+            : Gdiplus::Color(255, 255, 255, 255);
+        Gdiplus::SolidBrush clearBrush(parentBg);
+        g.FillRectangle(&clearBrush, outer);
+
+        Gdiplus::RectF rf(outer.X + 0.5f, outer.Y + 0.5f, outer.Width - 1.5f, outer.Height - 1.5f);
 
         bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
         bool isDisabled = (dis->itemState & ODS_DISABLED) != 0;
         bool isHovered = (dis->hwndItem == g_hHoveredBtn) && !isDisabled;
 
         Gdiplus::GraphicsPath path;
-        float radius = 8.0f;
-        if (dis->CtlID == IDC_BTN_LOCALHOST) radius = 6.0f;
+        float radius = SCF(7.0f);
         AddRoundRectPath(path, rf, radius);
 
         Gdiplus::Color bgColor, borderColor, textColor;
 
         if (dis->CtlID == IDC_BTN_CONNECT) {
-
             if (isDisabled) {
                 bgColor = Gdiplus::Color(255, 147, 197, 253);
                 borderColor = Gdiplus::Color(255, 191, 219, 254);
@@ -514,7 +503,6 @@ namespace {
                 textColor = Gdiplus::Color(255, 255, 255, 255);
             }
         } else if (dis->CtlID == IDC_BTN_SCAN) {
-
             if (isDisabled) {
                 bgColor = Gdiplus::Color(255, 148, 163, 184);
                 borderColor = Gdiplus::Color(255, 148, 163, 184);
@@ -533,29 +521,27 @@ namespace {
                 textColor = Gdiplus::Color(255, 255, 255, 255);
             }
         } else if (dis->CtlID == IDC_BTN_LOCALHOST) {
-
             if (isSelected) {
                 bgColor = Gdiplus::Color(255, 203, 213, 225);
                 borderColor = Gdiplus::Color(255, 148, 163, 184);
                 textColor = Gdiplus::Color(255, 15, 23, 42);
             } else if (isHovered) {
                 bgColor = Gdiplus::Color(255, 226, 232, 240);
-                borderColor = Gdiplus::Color(255, 203, 213, 225);
+                borderColor = Gdiplus::Color(255, 148, 163, 184);
                 textColor = Gdiplus::Color(255, 15, 23, 42);
             } else {
-                bgColor = Gdiplus::Color(255, 241, 245, 249);
+                bgColor = Gdiplus::Color(255, 248, 250, 252);
                 borderColor = Gdiplus::Color(255, 203, 213, 225);
                 textColor = Gdiplus::Color(255, 51, 65, 85);
             }
         } else {
-
             if (isSelected) {
                 bgColor = Gdiplus::Color(255, 226, 232, 240);
                 borderColor = Gdiplus::Color(255, 148, 163, 184);
                 textColor = Gdiplus::Color(255, 15, 23, 42);
             } else if (isHovered) {
                 bgColor = Gdiplus::Color(255, 241, 245, 249);
-                borderColor = Gdiplus::Color(255, 203, 213, 225);
+                borderColor = Gdiplus::Color(255, 148, 163, 184);
                 textColor = Gdiplus::Color(255, 15, 23, 42);
             } else {
                 bgColor = Gdiplus::Color(255, 255, 255, 255);
@@ -573,39 +559,22 @@ namespace {
         GetWindowTextW(dis->hwndItem, text, 127);
 
         Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::Font font(&ff, (dis->CtlID == IDC_BTN_CONNECT) ? 13.0f : 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font(&ff, SCF((dis->CtlID == IDC_BTN_CONNECT) ? 13.0f : 12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::SolidBrush textBrush(textColor);
-        Gdiplus::StringFormat sf;
-        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-        if (dis->CtlID == IDC_BTN_SCAN) {
-            float icX = rf.X + 18.0f;
-            float icY = rf.Y + rf.Height / 2.0f;
-            float r = 5.5f;
+        UiIcons::IconId iconId = UiIcons::ICON_COUNT;
+        if (dis->CtlID == IDC_BTN_SCAN) iconId = UiIcons::ICON_REFRESH_WHITE;
+        else if (dis->CtlID == IDC_BTN_CONNECT) iconId = UiIcons::ICON_CONNECT_WHITE;
+        else if (dis->CtlID == IDC_BTN_LOCALHOST) iconId = UiIcons::ICON_LOCALHOST;
+        else if (dis->CtlID == IDC_BTN_EXIT) iconId = UiIcons::ICON_EXIT_DOOR;
 
-            Gdiplus::Pen arcPen(textColor, 1.6f);
-            arcPen.SetStartCap(Gdiplus::LineCapRound);
-            arcPen.SetEndCap(Gdiplus::LineCapRound);
-
-            g.DrawArc(&arcPen, icX - r, icY - r, r * 2.0f, r * 2.0f, 215.0f, 170.0f);
-
-            float ax1 = icX + r * 0.82f;
-            float ay1 = icY - r * 0.57f;
-            g.DrawLine(&arcPen, ax1, ay1, ax1 - 3.2f, ay1 - 2.5f);
-            g.DrawLine(&arcPen, ax1, ay1, ax1 - 3.2f, ay1 + 2.5f);
-
-            g.DrawArc(&arcPen, icX - r, icY - r, r * 2.0f, r * 2.0f, 35.0f, 170.0f);
-
-            float ax2 = icX - r * 0.82f;
-            float ay2 = icY + r * 0.57f;
-            g.DrawLine(&arcPen, ax2, ay2, ax2 + 3.2f, ay2 + 2.5f);
-            g.DrawLine(&arcPen, ax2, ay2, ax2 + 3.2f, ay2 - 2.5f);
-
-            Gdiplus::RectF textRect(rf.X + 22.0f, rf.Y, rf.Width - 22.0f, rf.Height);
-            g.DrawString(text, -1, &font, textRect, &sf, &textBrush);
+        if (iconId != UiIcons::ICON_COUNT) {
+            UiIcons::DrawButtonContent(g, iconId, text, font, rf, textBrush, SCF(16.0f), SCF(6.0f));
         } else {
+            Gdiplus::StringFormat sf;
+            sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             g.DrawString(text, -1, &font, rf, &sf, &textBrush);
         }
     }
@@ -614,23 +583,24 @@ namespace {
         switch (msg) {
             case WM_CREATE: {
                 g_hConnectWnd = hwnd;
+                g_dpiScale = GetDpiScale(hwnd);
 
-                g_hFontTitle = CreateFontW(26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                g_hFontTitle = CreateFontW(-SC(20.0f), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-                g_hFontSub = CreateFontW(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                g_hFontSub = CreateFontW(-SC(11.0f), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-                g_hFontNormal = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                g_hFontNormal = CreateFontW(-SC(12.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-                g_hFontHeader = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                g_hFontHeader = CreateFontW(-SC(12.5f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-                g_hFontCardTitle = CreateFontW(17, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                g_hFontCardTitle = CreateFontW(-SC(13.5f), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-                g_hFontEdit = CreateFontW(17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                g_hFontEdit = CreateFontW(-SC(13.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
                 g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
@@ -638,70 +608,71 @@ namespace {
 
                 g_hBtnScan = CreateWindowExW(0, L"BUTTON", L"Quét mạng",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                    608, 22, 124, 36, hwnd, (HMENU)IDC_BTN_SCAN, GetModuleHandle(NULL), NULL);
+                    SC(628.0f), SC(18.0f), SC(128.0f), SC(36.0f), hwnd, (HMENU)IDC_BTN_SCAN, GetModuleHandle(NULL), NULL);
 
                 g_hListClients = CreateWindowExW(0, L"SysListView32", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                    36, 132, 688, 202, hwnd, (HMENU)IDC_LIST_CLIENTS, GetModuleHandle(NULL), NULL);
+                    SC(40.0f), SC(132.0f), SC(700.0f), SC(190.0f), hwnd, (HMENU)IDC_LIST_CLIENTS, GetModuleHandle(NULL), NULL);
 
                 ListView_SetExtendedListViewStyle(g_hListClients, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
                 ListView_SetBkColor(g_hListClients, RGB(255, 255, 255));
                 ListView_SetTextBkColor(g_hListClients, RGB(255, 255, 255));
 
-                g_hImageList = ImageList_Create(1, 34, ILC_COLOR32, 1, 1);
+                g_hImageList = ImageList_Create(1, SC(36.0f), ILC_COLOR32, 1, 1);
                 ListView_SetImageList(g_hListClients, g_hImageList, LVSIL_SMALL);
 
                 g_hHeader = ListView_GetHeader(g_hListClients);
                 if (g_hHeader) {
+                    SetWindowLongPtrW(g_hHeader, GWL_STYLE, (GetWindowLongPtrW(g_hHeader, GWL_STYLE) & ~HDS_BUTTONS) | HDS_FLAT);
                     g_oldHeaderProc = (WNDPROC)SetWindowLongPtrW(g_hHeader, GWLP_WNDPROC, (LONG_PTR)HeaderSubclassProc);
                 }
 
                 LVCOLUMNW lvc = {};
                 lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
 
-                lvc.iSubItem = 0; lvc.cx = 220; lvc.pszText = (LPWSTR)L"Tên máy tính";
+                lvc.iSubItem = 0; lvc.cx = SC(236.0f); lvc.pszText = (LPWSTR)L"Tên máy tính";
                 ListView_InsertColumn(g_hListClients, 0, &lvc);
 
-                lvc.iSubItem = 1; lvc.cx = 140; lvc.pszText = (LPWSTR)L"Địa chỉ IP";
+                lvc.iSubItem = 1; lvc.cx = SC(140.0f); lvc.pszText = (LPWSTR)L"Địa chỉ IP";
                 ListView_InsertColumn(g_hListClients, 1, &lvc);
 
-                lvc.iSubItem = 2; lvc.cx = 140; lvc.pszText = (LPWSTR)L"Tài khoản User";
+                lvc.iSubItem = 2; lvc.cx = SC(150.0f); lvc.pszText = (LPWSTR)L"Tài khoản User";
                 ListView_InsertColumn(g_hListClients, 2, &lvc);
 
-                lvc.iSubItem = 3; lvc.cx = 170; lvc.pszText = (LPWSTR)L"Trạng thái";
+                lvc.iSubItem = 3; lvc.cx = SC(170.0f); lvc.pszText = (LPWSTR)L"Trạng thái";
                 ListView_InsertColumn(g_hListClients, 3, &lvc);
+
+                g_hChkCompat = CreateWindowExW(0, L"BUTTON", L"Tương thích VNC",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                    SC(622.0f), SC(366.0f), SC(118.0f), SC(22.0f), hwnd, (HMENU)IDC_CHK_COMPAT, GetModuleHandle(NULL), NULL);
+                SendMessageW(g_hChkCompat, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
                 g_hEditIp = CreateWindowExW(0, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                    70, 405, 130, 20, hwnd, (HMENU)IDC_EDIT_IP, GetModuleHandle(NULL), NULL);
+                    SC(74.0f), SC(414.0f), SC(164.0f), SC(20.0f), hwnd, (HMENU)IDC_EDIT_IP, GetModuleHandle(NULL), NULL);
                 SendMessageW(g_hEditIp, WM_SETFONT, (WPARAM)g_hFontEdit, TRUE);
-
+                SendMessageW(g_hEditIp, EM_SETCUEBANNER, TRUE, (LPARAM)L"Địa chỉ IP...");
                 g_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditIp, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc);
 
                 g_hEditPin = CreateWindowExW(0, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
-                    248, 405, 74, 20, hwnd, (HMENU)IDC_EDIT_PIN, GetModuleHandle(NULL), NULL);
+                    SC(290.0f), SC(414.0f), SC(90.0f), SC(20.0f), hwnd, (HMENU)IDC_EDIT_PIN, GetModuleHandle(NULL), NULL);
                 SendMessageW(g_hEditPin, WM_SETFONT, (WPARAM)g_hFontEdit, TRUE);
                 SendMessageW(g_hEditPin, EM_SETLIMITTEXT, 8, 0);
-
+                SendMessageW(g_hEditPin, EM_SETCUEBANNER, TRUE, (LPARAM)L"Mã PIN");
                 g_oldPinEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditPin, GWLP_WNDPROC, (LONG_PTR)PinEditSubclassProc);
 
                 g_hBtnLocalhost = CreateWindowExW(0, L"BUTTON", L"Localhost",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                    338, 394, 78, 36, hwnd, (HMENU)IDC_BTN_LOCALHOST, GetModuleHandle(NULL), NULL);
+                    SC(398.0f), SC(404.0f), SC(102.0f), SC(40.0f), hwnd, (HMENU)IDC_BTN_LOCALHOST, GetModuleHandle(NULL), NULL);
 
-                g_hChkCompat = CreateWindowExW(0, L"BUTTON", L"Tương thích VNC",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                    424, 400, 120, 24, hwnd, (HMENU)IDC_CHK_COMPAT, GetModuleHandle(NULL), NULL);
-                SendMessageW(g_hChkCompat, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
-
-                g_hBtnConnect = CreateWindowExW(0, L"BUTTON", L"↗  Kết nối",
+                g_hBtnConnect = CreateWindowExW(0, L"BUTTON", L"Kết nối",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                    552, 400, 102, 38, hwnd, (HMENU)IDC_BTN_CONNECT, GetModuleHandle(NULL), NULL);
+                    SC(520.0f), SC(404.0f), SC(122.0f), SC(40.0f), hwnd, (HMENU)IDC_BTN_CONNECT, GetModuleHandle(NULL), NULL);
 
                 g_hBtnExit = CreateWindowExW(0, L"BUTTON", L"Thoát",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                    662, 400, 70, 38, hwnd, (HMENU)IDC_BTN_EXIT, GetModuleHandle(NULL), NULL);
+                    SC(652.0f), SC(404.0f), SC(88.0f), SC(40.0f), hwnd, (HMENU)IDC_BTN_EXIT, GetModuleHandle(NULL), NULL);
 
                 SetTimer(hwnd, TIMER_SCAN_ID, 3500, NULL);
 
@@ -734,7 +705,7 @@ namespace {
                     Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 241, 245, 249));
                     g.FillRectangle(&bgBrush, 0, 0, clientW, clientH);
 
-                    DrawNetworkBannerIcon(g, 26.0f, 20.0f);
+                    UiIcons::Draw(g, UiIcons::ICON_APP_NETWORK, SCF(24.0f), SCF(18.0f), SCF(44.0f), SCF(44.0f));
 
                     Gdiplus::FontFamily ff(L"Segoe UI");
                     Gdiplus::StringFormat sfLeft;
@@ -742,17 +713,17 @@ namespace {
                     sfLeft.SetLineAlignment(Gdiplus::StringAlignmentNear);
                     sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-                    Gdiplus::Font fontPre(&ff, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                    Gdiplus::Font fontPre(&ff, SCF(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                     Gdiplus::SolidBrush preBrush(Gdiplus::Color(255, 71, 85, 105));
-                    g.DrawString(L"LAN REMOTE DESKTOP", -1, &fontPre, Gdiplus::PointF(80.0f, 18.0f), &sfLeft, &preBrush);
+                    g.DrawString(L"LAN REMOTE DESKTOP", -1, &fontPre, Gdiplus::PointF(SCF(80.0f), SCF(17.0f)), &sfLeft, &preBrush);
 
-                    Gdiplus::Font fontMain(&ff, 18.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                    Gdiplus::Font fontMain(&ff, SCF(19.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                     Gdiplus::SolidBrush mainBrush(Gdiplus::Color(255, 15, 23, 42));
-                    g.DrawString(L"QUẢN LÝ KẾT NỐI", -1, &fontMain, Gdiplus::PointF(80.0f, 32.0f), &sfLeft, &mainBrush);
+                    g.DrawString(L"QUẢN LÝ KẾT NỐI", -1, &fontMain, Gdiplus::PointF(SCF(80.0f), SCF(31.0f)), &sfLeft, &mainBrush);
 
-                    Gdiplus::Font fontDesc(&ff, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::Font fontDesc(&ff, SCF(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
                     Gdiplus::SolidBrush descBrush(Gdiplus::Color(255, 100, 116, 139));
-                    g.DrawString(L"Tự động phát hiện các máy Client trong mạng LAN • Kết nối điều khiển", -1, &fontDesc, Gdiplus::PointF(80.0f, 57.0f), &sfLeft, &descBrush);
+                    g.DrawString(L"Tự động phát hiện các máy Client trong mạng LAN  •  Kết nối điều khiển", -1, &fontDesc, Gdiplus::PointF(SCF(80.0f), SCF(56.0f)), &sfLeft, &descBrush);
 
                     Gdiplus::StringFormat sfRight;
                     sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
@@ -764,70 +735,89 @@ namespace {
                     else if (g_statusColorType == 2) statColor = Gdiplus::Color(255, 220, 38, 38);
 
                     Gdiplus::SolidBrush statBrush(statColor);
-                    Gdiplus::Font fontStat(&ff, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                    Gdiplus::RectF statRect(460.0f, 62.0f, 272.0f, 20.0f);
-                    g.DrawString(g_statusText.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
-
-                    Gdiplus::RectF card1Rect(24.0f, 88.0f, (float)(clientW - 48), 252.0f);
-                    Gdiplus::GraphicsPath card1Path;
-                    AddRoundRectPath(card1Path, card1Rect, 10.0f);
+                    Gdiplus::Font fontStat(&ff, SCF(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::RectF statRect(SCF(416.0f), SCF(58.0f), (float)clientW - SCF(440.0f), SCF(20.0f));
+                    std::wstring statDisplay = g_statusText;
+                    bool hasStatIcon = false;
+                    UiIcons::IconId statIcon = UiIcons::ICON_CHECK_OK;
+                    if (statDisplay.rfind(L"✓ ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_CHECK_OK;
+                    } else if (statDisplay.rfind(L"! ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_ALERT_ERROR;
+                    } else if (statDisplay.rfind(L"● ", 0) == 0) {
+                        statDisplay = statDisplay.substr(2);
+                        hasStatIcon = true;
+                        statIcon = UiIcons::ICON_REFRESH_BLUE;
+                    }
+                    if (hasStatIcon) {
+                        Gdiplus::StringFormat sfStat(Gdiplus::StringFormat::GenericTypographic());
+                        sfStat.SetAlignment(Gdiplus::StringAlignmentNear);
+                        sfStat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                        sfStat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+                        Gdiplus::RectF bounds;
+                        g.MeasureString(statDisplay.c_str(), -1, &fontStat, Gdiplus::PointF(0.0f, 0.0f), &sfStat, &bounds);
+                        float iconSz = SCF(14.0f);
+                        float iconGap = SCF(5.0f);
+                        float textX = statRect.GetRight() - bounds.Width;
+                        float iconX = textX - iconGap - iconSz;
+                        float iconY = statRect.Y + (statRect.Height - iconSz) / 2.0f;
+                        if (iconX >= statRect.X) {
+                            UiIcons::Draw(g, statIcon, iconX, iconY, iconSz, iconSz);
+                            Gdiplus::RectF textRect(textX, statRect.Y, bounds.Width + SCF(2.0f), statRect.Height);
+                            g.DrawString(statDisplay.c_str(), -1, &fontStat, textRect, &sfStat, &statBrush);
+                        } else {
+                            g.DrawString(statDisplay.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
+                        }
+                    } else {
+                        g.DrawString(statDisplay.c_str(), -1, &fontStat, statRect, &sfRight, &statBrush);
+                    }
 
                     Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 255, 255, 255));
                     Gdiplus::Pen cardBorder(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+
+                    Gdiplus::RectF card1Rect(SCF(24.0f), SCF(88.0f), (float)clientW - SCF(48.0f), SCF(248.0f));
+                    Gdiplus::GraphicsPath card1Path;
+                    AddRoundRectPath(card1Path, card1Rect, SCF(10.0f));
                     g.FillPath(&whiteBrush, &card1Path);
                     g.DrawPath(&cardBorder, &card1Path);
 
-                    Gdiplus::Font fontCard1(&ff, 13.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                    Gdiplus::SolidBrush card1TitleBrush(Gdiplus::Color(255, 15, 23, 42));
-                    g.DrawString(L"Danh sách máy Client đang bật trong mạng LAN", -1, &fontCard1, Gdiplus::PointF(40.0f, 102.0f), &sfLeft, &card1TitleBrush);
+                    Gdiplus::Font fontCard1(&ff, SCF(13.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                    Gdiplus::SolidBrush cardTitleBrush(Gdiplus::Color(255, 15, 23, 42));
+                    g.DrawString(L"Danh sách máy Client đang bật trong mạng LAN", -1, &fontCard1, Gdiplus::PointF(SCF(40.0f), SCF(102.0f)), &sfLeft, &cardTitleBrush);
 
-                    Gdiplus::RectF card2Rect(24.0f, 356.0f, 308.0f, 84.0f);
+                    Gdiplus::RectF card2Rect(SCF(24.0f), SCF(352.0f), (float)clientW - SCF(48.0f), SCF(116.0f));
                     Gdiplus::GraphicsPath card2Path;
-                    AddRoundRectPath(card2Path, card2Rect, 10.0f);
+                    AddRoundRectPath(card2Path, card2Rect, SCF(10.0f));
                     g.FillPath(&whiteBrush, &card2Path);
                     g.DrawPath(&cardBorder, &card2Path);
 
-                    Gdiplus::Font fontCard2(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                    g.DrawString(L"Hoặc nhập IP & Mã PIN Client thủ công:", -1, &fontCard2, Gdiplus::PointF(38.0f, 368.0f), &sfLeft, &card1TitleBrush);
+                    Gdiplus::Font fontCard2(&ff, SCF(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                    g.DrawString(L"Hoặc nhập IP & Mã PIN Client thủ công:", -1, &fontCard2, Gdiplus::PointF(SCF(40.0f), SCF(368.0f)), &sfLeft, &cardTitleBrush);
 
-                    // IP Box
-                    Gdiplus::RectF ipBoxRect(38.0f, 394.0f, 166.0f, 36.0f);
+                    Gdiplus::RectF ipBoxRect(SCF(40.0f), SCF(404.0f), SCF(206.0f), SCF(40.0f));
                     Gdiplus::GraphicsPath ipBoxPath;
-                    AddRoundRectPath(ipBoxPath, ipBoxRect, 6.0f);
-
+                    AddRoundRectPath(ipBoxPath, ipBoxRect, SCF(7.0f));
                     Gdiplus::Pen ipBorderPen(g_editHasFocus ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 203, 213, 225),
                                             g_editHasFocus ? 1.6f : 1.0f);
+                    g.FillPath(&whiteBrush, &ipBoxPath);
                     g.DrawPath(&ipBorderPen, &ipBoxPath);
+                    UiIcons::Draw(g, UiIcons::ICON_IP_NETWORK, SCF(50.0f), SCF(415.0f), SCF(18.0f), SCF(18.0f));
 
-                    Gdiplus::RectF miniScr(44.0f, 404.0f, 22.0f, 15.0f);
-                    Gdiplus::GraphicsPath miniScrPath;
-                    AddRoundRectPath(miniScrPath, miniScr, 1.5f);
-                    Gdiplus::Pen miniPen(Gdiplus::Color(255, 71, 85, 105), 1.2f);
-                    g.DrawPath(&miniPen, &miniScrPath);
-                    g.DrawLine(&miniPen, 55.0f, 419.0f, 55.0f, 422.0f);
-                    g.DrawLine(&miniPen, 50.0f, 422.0f, 60.0f, 422.0f);
-
-                    Gdiplus::Font fontMiniIP(&ff, 8.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-                    Gdiplus::SolidBrush ipTextBrush(Gdiplus::Color(255, 71, 85, 105));
-                    Gdiplus::StringFormat sfCenter;
-                    sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    g.DrawString(L"IP", -1, &fontMiniIP, miniScr, &sfCenter, &ipTextBrush);
-
-                    // PIN Box
-                    Gdiplus::RectF pinBoxRect(212.0f, 394.0f, 114.0f, 36.0f);
+                    Gdiplus::RectF pinBoxRect(SCF(256.0f), SCF(404.0f), SCF(132.0f), SCF(40.0f));
                     Gdiplus::GraphicsPath pinBoxPath;
-                    AddRoundRectPath(pinBoxPath, pinBoxRect, 6.0f);
-
+                    AddRoundRectPath(pinBoxPath, pinBoxRect, SCF(7.0f));
                     Gdiplus::Pen pinBorderPen(g_pinHasFocus ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 203, 213, 225),
                                              g_pinHasFocus ? 1.6f : 1.0f);
+                    g.FillPath(&whiteBrush, &pinBoxPath);
                     g.DrawPath(&pinBorderPen, &pinBoxPath);
+                    UiIcons::Draw(g, UiIcons::ICON_PIN_KEY, SCF(266.0f), SCF(415.0f), SCF(18.0f), SCF(18.0f));
 
-                    Gdiplus::RectF miniPin(218.0f, 404.0f, 26.0f, 15.0f);
-                    Gdiplus::GraphicsPath miniPinPath;
-                    AddRoundRectPath(miniPinPath, miniPin, 1.5f);
-                    g.DrawPath(&miniPen, &miniPinPath);
-                    g.DrawString(L"PIN", -1, &fontMiniIP, miniPin, &sfCenter, &ipTextBrush);
+                    Gdiplus::Pen vSepPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                    g.DrawLine(&vSepPen, SCF(510.0f), SCF(410.0f), SCF(510.0f), SCF(438.0f));
                 }
 
                 BitBlt(hdc, 0, 0, clientW, clientH, memDC, 0, 0, SRCCOPY);
@@ -854,9 +844,9 @@ namespace {
                 HDC hdcStatic = (HDC)wp;
                 HWND hStatic = (HWND)lp;
                 if (hStatic == g_hChkCompat) {
-                    SetBkMode(hdcStatic, TRANSPARENT);
-                    SetTextColor(hdcStatic, RGB(30, 41, 59));
-                    return (LRESULT)g_hBgBrush;
+                    SetBkColor(hdcStatic, RGB(255, 255, 255));
+                    SetTextColor(hdcStatic, RGB(51, 65, 85));
+                    return (LRESULT)g_hWhiteBrush;
                 }
                 break;
             }
@@ -882,6 +872,8 @@ namespace {
                     }
                     TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
                     TrackMouseEvent(&tme);
+                    SetCursor(LoadCursorW(NULL, IDC_HAND));
+                    return TRUE;
                 } else {
                     if (g_hHoveredBtn) {
                         HWND old = g_hHoveredBtn;
@@ -902,13 +894,12 @@ namespace {
             }
 
             case WM_LBUTTONDOWN: {
-
                 int x = LOWORD(lp);
                 int y = HIWORD(lp);
-                if (x >= 38 && x <= 204 && y >= 394 && y <= 430) {
+                if (x >= SC(40.0f) && x <= SC(246.0f) && y >= SC(404.0f) && y <= SC(444.0f)) {
                     SetFocus(g_hEditIp);
                     SendMessageW(g_hEditIp, EM_SETSEL, 0, -1);
-                } else if (x >= 212 && x <= 326 && y >= 394 && y <= 430) {
+                } else if (x >= SC(256.0f) && x <= SC(388.0f) && y >= SC(404.0f) && y <= SC(444.0f)) {
                     SetFocus(g_hEditPin);
                     SendMessageW(g_hEditPin, EM_SETSEL, 0, -1);
                 }
@@ -959,18 +950,16 @@ namespace {
                             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
                             if (isSelected) {
-
                                 Gdiplus::RectF rf((float)rcItem.left + 2.0f, (float)rcItem.top + 2.0f,
                                                  (float)(rcItem.right - rcItem.left) - 4.0f, (float)(rcItem.bottom - rcItem.top) - 4.0f);
                                 Gdiplus::GraphicsPath selPath;
-                                AddRoundRectPath(selPath, rf, 6.0f);
+                                AddRoundRectPath(selPath, rf, SCF(6.0f));
 
                                 Gdiplus::SolidBrush selBg(Gdiplus::Color(255, 239, 246, 255));
                                 Gdiplus::Pen selBorder(Gdiplus::Color(255, 191, 219, 254), 1.0f);
                                 g.FillPath(&selBg, &selPath);
                                 g.DrawPath(&selBorder, &selPath);
                             } else {
-
                                 Gdiplus::SolidBrush whiteBg(Gdiplus::Color(255, 255, 255, 255));
                                 g.FillRectangle(&whiteBg, (INT)rcItem.left, (INT)rcItem.top, (INT)(rcItem.right - rcItem.left), (INT)(rcItem.bottom - rcItem.top));
 
@@ -1002,44 +991,41 @@ namespace {
                             sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
                             if (subItem == 0) {
-
                                 float rowH = (float)(subRect.bottom - subRect.top);
-                                float iconY = (float)subRect.top + (rowH - 17.0f) / 2.0f;
-                                DrawMonitorRowIcon(g, (float)subRect.left + 8.0f, iconY);
+                                float iconSize = SCF(18.0f);
+                                float iconY = (float)subRect.top + (rowH - iconSize) / 2.0f;
+                                UiIcons::Draw(g, UiIcons::ICON_DESKTOP, (float)subRect.left + SCF(10.0f), iconY, iconSize, iconSize);
 
                                 wchar_t nameBuf[128] = {0};
                                 ListView_GetItemText(g_hListClients, itemIdx, 0, nameBuf, 127);
 
-                                Gdiplus::Font fontName(&ff, 13.0f, isSelected ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                                Gdiplus::Font fontName(&ff, SCF(13.0f), isSelected ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
                                 Gdiplus::SolidBrush nameBrush(isSelected ? Gdiplus::Color(255, 30, 58, 138) : Gdiplus::Color(255, 15, 23, 42));
-                                Gdiplus::RectF textRect((float)subRect.left + 34.0f, (float)subRect.top, (float)(subRect.right - subRect.left - 34), rowH);
+                                Gdiplus::RectF textRect((float)subRect.left + SCF(36.0f), (float)subRect.top, (float)(subRect.right - subRect.left) - SCF(40.0f), rowH);
                                 g.DrawString(nameBuf, -1, &fontName, textRect, &sf, &nameBrush);
 
                                 return CDRF_SKIPDEFAULT;
                             } else if (subItem == 1) {
-
                                 wchar_t ipBuf[64] = {0};
                                 ListView_GetItemText(g_hListClients, itemIdx, 1, ipBuf, 63);
 
-                                Gdiplus::Font fontIP(&ff, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                                Gdiplus::Font fontIP(&ff, SCF(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
                                 Gdiplus::SolidBrush ipBrush(Gdiplus::Color(255, 51, 65, 85));
-                                Gdiplus::RectF textRect((float)subRect.left + 6.0f, (float)subRect.top, (float)(subRect.right - subRect.left - 6), (float)(subRect.bottom - subRect.top));
+                                Gdiplus::RectF textRect((float)subRect.left + SCF(10.0f), (float)subRect.top, (float)(subRect.right - subRect.left) - SCF(14.0f), (float)(subRect.bottom - subRect.top));
                                 g.DrawString(ipBuf, -1, &fontIP, textRect, &sf, &ipBrush);
 
                                 return CDRF_SKIPDEFAULT;
                             } else if (subItem == 2) {
-
                                 wchar_t userBuf[64] = {0};
                                 ListView_GetItemText(g_hListClients, itemIdx, 2, userBuf, 63);
 
-                                Gdiplus::Font fontUser(&ff, 13.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                                Gdiplus::Font fontUser(&ff, SCF(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
                                 Gdiplus::SolidBrush userBrush(Gdiplus::Color(255, 51, 65, 85));
-                                Gdiplus::RectF textRect((float)subRect.left + 6.0f, (float)subRect.top, (float)(subRect.right - subRect.left - 6), (float)(subRect.bottom - subRect.top));
+                                Gdiplus::RectF textRect((float)subRect.left + SCF(10.0f), (float)subRect.top, (float)(subRect.right - subRect.left) - SCF(14.0f), (float)(subRect.bottom - subRect.top));
                                 g.DrawString(userBuf, -1, &fontUser, textRect, &sf, &userBrush);
 
                                 return CDRF_SKIPDEFAULT;
                             } else if (subItem == 3) {
-
                                 wchar_t statusBuf[64] = {0};
                                 ListView_GetItemText(g_hListClients, itemIdx, 3, statusBuf, 63);
 
@@ -1079,13 +1065,11 @@ namespace {
 
                     for (auto it = g_discoveredList.begin(); it != g_discoveredList.end(); ) {
                         if (it->isOnline && (now - it->lastSeenTick > 8000)) {
-
                             it->isOnline = false;
                             it->isBusy = false;
                             listChanged = true;
                             ++it;
                         } else if (!it->isOnline && (now - it->lastSeenTick > 60000)) {
-
                             it = g_discoveredList.erase(it);
                             listChanged = true;
                         } else {
@@ -1135,7 +1119,6 @@ namespace {
                         g_discoveredList.push_back(item);
                     }
                 } else {
-
                     if (it != g_discoveredList.end()) {
                         it->isOnline = false;
                         it->isBusy = false;
@@ -1192,7 +1175,7 @@ namespace {
                     if (pErr && !pErr->empty()) {
                         errW = Utils::Utf8ToWide(*pErr);
                     }
-                    SetStatus(L"⚠ Kết nối thất bại!", 2);
+                    SetStatus(L"! Kết nối thất bại", 2);
                     MessageBoxW(hwnd, errW.c_str(), L"Lỗi kết nối", MB_OK | MB_ICONERROR);
                     SetFocus(g_hEditIp);
                 }
@@ -1250,6 +1233,7 @@ namespace ConnectWindow {
         g_discoveredList.clear();
         g_hasAutoFilledIp = false;
         g_userManuallyEditedIp = false;
+        g_dpiScale = GetDpiScale(NULL);
 
         WNDCLASSW wc = {};
         wc.lpfnWndProc = ConnectWndProc;
@@ -1260,8 +1244,8 @@ namespace ConnectWindow {
 
         RegisterClassW(&wc);
 
-        int targetClientW = 760;
-        int targetClientH = 470;
+        int targetClientW = SC(780.0f);
+        int targetClientH = SC(492.0f);
 
         RECT wr = { 0, 0, targetClientW, targetClientH };
         AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);

@@ -20,7 +20,7 @@ if "%1"=="test" (
     )
 
     echo Dang bien dich bo kiem thu M4...
-    g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests\test_remote_features.cpp Client\System\InputInjector.cpp Client\Media\ScreenCapture.cpp Shared\CRC32.cpp Shared\Utils.cpp -o tests\test_remote_features.exe -O2 -luser32 -lgdi32 -ld3d11 -ldxgi -lturbojpeg -DUNICODE -D_UNICODE
+    g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests\test_remote_features.cpp Client\System\InputInjector.cpp Client\Media\ScreenCapture.cpp Client\Core\Diagnostics.cpp Shared\CRC32.cpp Shared\Utils.cpp -o tests\test_remote_features.exe -O2 -luser32 -lgdi32 -ld3d11 -ldxgi -lturbojpeg -DUNICODE -D_UNICODE
     if errorlevel 1 (
         echo [ERROR] Bien dich test_remote_features that bai!
         exit /b 1
@@ -48,4 +48,5 @@ if "%1"=="test" (
 
     echo.
     echo [SUCCESS] Toan bo bo kiem thu M3 ^& M4 da chay va vuot qua 100%!
+    exit /b 0
 )

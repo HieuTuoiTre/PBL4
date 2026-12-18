@@ -9,9 +9,12 @@
 #include <mmsystem.h>
 
 // Include AudioPlayer implementation logic for testing
-#define AUDIO_RING_SIZE 32
+#define AUDIO_RING_SIZE 16
 #define SAMPLES_PER_CHUNK 960 // 40ms ở 24.000 Hz, Mono 16-bit (960 samples = 1920 bytes)
-#define PREBUFFER_CHUNKS 2
+#define PREBUFFER_CHUNKS 3
+#define MAX_INFLIGHT_CHUNKS 6
+#define MAX_STAGING_CHUNKS 4
+#define TRIM_TARGET_CHUNKS 2
 
 namespace AudioTest {
     // -------------------------------------------------------------
@@ -109,6 +112,7 @@ namespace AudioTest {
         int audioIdx = 0;
         int totalChunksWritten = 0;
         int totalResets = 0;
+        int lastWrittenSlot = -1;
         bool isMuted = false;
 
         // Mock hardware buffers
@@ -124,10 +128,32 @@ namespace AudioTest {
             audioIdx = 0;
             totalChunksWritten = 0;
             totalResets = 0;
+            lastWrittenSlot = -1;
             for (int i = 0; i < AUDIO_RING_SIZE; i++) {
                 headers[i] = MockHdr();
                 buffers[i].resize(SAMPLES_PER_CHUNK, 0);
             }
+        }
+
+        int CountInFlight() const {
+            int count = 0;
+            for (int i = 0; i < AUDIO_RING_SIZE; i++) {
+                if (headers[i].isPrepared && !(headers[i].dwFlags & WHDR_DONE)) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        bool CompleteOneInFlight() {
+            for (int i = 0; i < AUDIO_RING_SIZE; i++) {
+                int idx = (audioIdx + i) % AUDIO_RING_SIZE;
+                if (headers[idx].isPrepared && !(headers[idx].dwFlags & WHDR_DONE)) {
+                    headers[idx].dwFlags |= WHDR_DONE;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void PlayChunk(const char* rawData, int byteSize) {
@@ -138,6 +164,15 @@ namespace AudioTest {
 
             stagingBuffer.insert(stagingBuffer.end(), pcmSamples, pcmSamples + sampleCount);
 
+            int inFlight = CountInFlight();
+
+            const size_t MAX_PREBUF_SAFETY_SAMPLES = SAMPLES_PER_CHUNK * 8;
+            const size_t TRIM_TARGET_SAMPLES = SAMPLES_PER_CHUNK * TRIM_TARGET_CHUNKS;
+            if (stagingBuffer.size() > MAX_PREBUF_SAFETY_SAMPLES) {
+                size_t excess = stagingBuffer.size() - TRIM_TARGET_SAMPLES;
+                stagingBuffer.erase(stagingBuffer.begin(), stagingBuffer.begin() + excess);
+            }
+
             if (prebuffering) {
                 if (stagingBuffer.size() < (size_t)(SAMPLES_PER_CHUNK * PREBUFFER_CHUNKS)) {
                     return; // Hold until prebuffer is ready
@@ -145,7 +180,7 @@ namespace AudioTest {
                 prebuffering = false;
             }
 
-            while (stagingBuffer.size() >= SAMPLES_PER_CHUNK) {
+            while (stagingBuffer.size() >= SAMPLES_PER_CHUNK && inFlight < MAX_INFLIGHT_CHUNKS) {
                 int targetSlot = -1;
                 for (int i = 0; i < AUDIO_RING_SIZE; i++) {
                     int idx = (audioIdx + i) % AUDIO_RING_SIZE;
@@ -157,7 +192,7 @@ namespace AudioTest {
                 }
 
                 if (targetSlot == -1) {
-                    targetSlot = audioIdx; // overwrite oldest
+                    break;
                 }
 
                 MockHdr& hdr = headers[targetSlot];
@@ -167,8 +202,16 @@ namespace AudioTest {
                 buffers[targetSlot].assign(stagingBuffer.begin(), stagingBuffer.begin() + SAMPLES_PER_CHUNK);
                 stagingBuffer.erase(stagingBuffer.begin(), stagingBuffer.begin() + SAMPLES_PER_CHUNK);
 
+                lastWrittenSlot = targetSlot;
                 totalChunksWritten++;
+                inFlight++;
                 audioIdx = (targetSlot + 1) % AUDIO_RING_SIZE;
+            }
+
+            const size_t MAX_STAGING_SAMPLES = SAMPLES_PER_CHUNK * MAX_STAGING_CHUNKS;
+            if (stagingBuffer.size() > MAX_STAGING_SAMPLES) {
+                size_t excess = stagingBuffer.size() - TRIM_TARGET_SAMPLES;
+                stagingBuffer.erase(stagingBuffer.begin(), stagingBuffer.begin() + excess);
             }
         }
     };
@@ -263,38 +306,62 @@ int main() {
         TEST("Test 5b: 16-bit PCM preserves value (~10000)", std::abs(output[0] - 10000) < 5);
     }
 
-    // TEST 6: AudioPlayer Jitter Buffer & Burst Stress Test (24kHz Mono: 960 samples/chunk)
+    // TEST 6: AudioPlayer Jitter Buffer & Bounded Low-Latency Queue (24kHz Mono: 960 samples/chunk)
     {
         AudioTest::SimulatedPlayer player;
         player.Reset();
 
-        // Feed 1 chunk (40ms = 960 samples) -> Should be held in pre-buffering (PREBUFFER_CHUNKS = 2)
-        std::vector<int16_t> chunk(960, 1000);
+        // Feed 1..2 chunks (40..80ms) -> Held in pre-buffering (PREBUFFER_CHUNKS = 3)
+        std::vector<int16_t> chunk(SAMPLES_PER_CHUNK, 10);
         player.PlayChunk((const char*)chunk.data(), (int)chunk.size() * sizeof(int16_t));
-        TEST("Test 6a: Jitter buffer holds 1st chunk during pre-buffering", player.totalChunksWritten == 0);
-
-        // Feed 2nd chunk -> Pre-buffering threshold reached, both chunks written to hardware!
         player.PlayChunk((const char*)chunk.data(), (int)chunk.size() * sizeof(int16_t));
-        TEST("Test 6b: Pre-buffering triggers release of 2 chunks", player.totalChunksWritten == 2);
+        TEST("Test 6a: Jitter buffer holds 1st-2nd chunks during pre-buffering", player.totalChunksWritten == 0);
 
-        // Feed a burst of 15 chunks (simulating network congestion arrival)
-        for (int i = 0; i < 15; i++) {
+        // Feed 3rd chunk -> Pre-buffering threshold reached, all 3 chunks written to hardware!
+        player.PlayChunk((const char*)chunk.data(), (int)chunk.size() * sizeof(int16_t));
+        TEST("Test 6b: Pre-buffering triggers release of 3 chunks",
+             player.totalChunksWritten == 3 && player.CountInFlight() == 3);
+
+        // Normal 3-chunk jitter burst fills driver up to MAX_INFLIGHT_CHUNKS (6) with zero drops
+        for (int i = 0; i < 3; i++) {
             player.PlayChunk((const char*)chunk.data(), (int)chunk.size() * sizeof(int16_t));
         }
-        TEST("Test 6c: Burst of 15 chunks queued smoothly without reset (17 chunks total)", player.totalChunksWritten == 17);
+        bool noDropOnNormalBurst = (player.CountInFlight() == MAX_INFLIGHT_CHUNKS) && player.stagingBuffer.empty();
+
+        // Feed an overflow burst of 20 chunks with distinct sample IDs 100..119 while driver hasn't completed any
+        for (int i = 0; i < 20; i++) {
+            std::vector<int16_t> burstChunk(SAMPLES_PER_CHUNK, static_cast<int16_t>(100 + i));
+            player.PlayChunk((const char*)burstChunk.data(), (int)burstChunk.size() * sizeof(int16_t));
+        }
+        TEST("Test 6c: Normal burst lossless and overflow bounded to MAX_INFLIGHT_CHUNKS (6)",
+             noDropOnNormalBurst && player.CountInFlight() <= MAX_INFLIGHT_CHUNKS &&
+             player.stagingBuffer.size() <= (size_t)(SAMPLES_PER_CHUNK * MAX_STAGING_CHUNKS));
+
+        // When 1 hardware slot finishes and newest chunk 120 arrives, oldest stale chunks were dropped
+        player.CompleteOneInFlight();
+        std::vector<int16_t> latestChunk(SAMPLES_PER_CHUNK, 120);
+        player.PlayChunk((const char*)latestChunk.data(), (int)latestChunk.size() * sizeof(int16_t));
+        TEST("Test 6d: Next played chunk jumps to newest audio after burst drop",
+             player.lastWrittenSlot >= 0 && player.buffers[player.lastWrittenSlot][0] >= 117);
     }
 
-    // TEST 7: Ring Buffer Overflow Safety
+    // TEST 7: Severe Driver Stall Bounded Drop & Recovery
     {
         AudioTest::SimulatedPlayer player;
         player.Reset();
-        std::vector<int16_t> chunk(960, 500);
 
-        // Write 40 chunks while marking none as done (simulating severe driver lag)
+        // Write 40 chunks while marking none as done (simulating severe driver stall)
         for (int i = 0; i < 40; i++) {
+            std::vector<int16_t> chunk(SAMPLES_PER_CHUNK, static_cast<int16_t>(500 + i));
             player.PlayChunk((const char*)chunk.data(), (int)chunk.size() * sizeof(int16_t));
         }
-        TEST("Test 7: Overwriting oldest without crashing or deadlocking", player.totalChunksWritten == 40);
+        bool boundedUnderStall = (player.CountInFlight() == MAX_INFLIGHT_CHUNKS) &&
+                                 (player.stagingBuffer.size() <= SAMPLES_PER_CHUNK * MAX_STAGING_CHUNKS);
+        while (player.CompleteOneInFlight()) {}
+        std::vector<int16_t> freshChunk(SAMPLES_PER_CHUNK, 999);
+        player.PlayChunk((const char*)freshChunk.data(), (int)freshChunk.size() * sizeof(int16_t));
+        TEST("Test 7: Stall bounds backlog and recovers cleanly with newest chunk",
+             boundedUnderStall && player.lastWrittenSlot >= 0 && player.buffers[player.lastWrittenSlot][0] == 999);
     }
 
     // TEST 8: Signal Continuity & Harmonic Cleanliness

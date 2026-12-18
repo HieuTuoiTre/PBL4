@@ -37,23 +37,8 @@ namespace RfbServer {
     void Stop();
 
     /**
-     * @brief Checks if the RFB Server is actively listening or handling a session.
-     */
-    bool IsRunning();
-
-    /**
-     * @brief Checks if a VNC Viewer client is currently connected.
-     */
-    bool IsClientConnected();
-
-    /**
      * @brief Returns the current TigerVNC State Machine state of the server session.
      */
     Rfb::RfbState GetState();
-
-    /**
-     * @brief Forces a full screen framebuffer update to be sent to the client on the next cycle.
-     */
-    void ForceFullUpdate();
 
 } // namespace RfbServer

@@ -5,7 +5,11 @@
 #include <thread>
 #include <vector>
 #include <chrono>
-#include <sstream>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
+#include <unordered_map>
 
 namespace {
     std::atomic<bool> g_isConnected(false);
@@ -13,12 +17,121 @@ namespace {
 
     TcpClient g_client;
     std::thread g_workerThread;
+    std::thread g_decodeThread;
+
+    struct PendingRect {
+        enum class Kind { Jpeg, Raw, Solid } kind = Kind::Jpeg;
+        Protocol::VideoDeltaHeader delta = {};
+        std::vector<char> data;
+        uint32_t solidColor = 0;
+    };
+
+    struct PendingUpdate {
+        std::vector<PendingRect> rects;
+        uint64_t receivedAtMs = 0;
+    };
+
+    std::mutex g_decodeQueueMutex;
+    std::condition_variable g_decodeQueueCv;
+    std::deque<PendingUpdate> g_decodeQueue;
+    std::ofstream g_videoLog;
+    std::mutex g_videoLogMutex;
+    uint64_t g_decodeWindowStart = 0;
+    uint64_t g_decodeFrames = 0;
+    double g_decodeLatencyMs = 0.0;
+    uint64_t g_decodeDropped = 0;
+    std::unordered_map<std::string, uint64_t> g_videoEventCounts;
+    std::mutex g_disconnectCbMutex;
+    RfbClient::DisconnectCallback g_disconnectCallback;
+
+    void LogVideoEvent(const char* stage, const std::string& detail) {
+        std::lock_guard<std::mutex> lock(g_videoLogMutex);
+        if (!g_videoLog.is_open() || !stage) return;
+        uint64_t& eventCount = g_videoEventCounts[stage];
+        if (++eventCount > 3) return; // Keep per-frame logging overhead bounded.
+        g_videoLog << "event_ms=" << GetTickCount64() << " stage=" << stage
+                   << " detail=\"" << detail << "\"\n";
+        g_videoLog.flush();
+    }
+
+    void RecordDecodeMetrics(uint64_t receivedAtMs) {
+        const uint64_t now = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g_videoLogMutex);
+        ++g_decodeFrames;
+        g_decodeLatencyMs += static_cast<double>(now - receivedAtMs);
+        if (g_decodeWindowStart == 0) g_decodeWindowStart = now;
+        if (now - g_decodeWindowStart >= 1000 && g_videoLog.is_open()) {
+            const double seconds = static_cast<double>(now - g_decodeWindowStart) / 1000.0;
+            g_videoLog << "decode_fps=" << (static_cast<double>(g_decodeFrames) / seconds)
+                       << " receive_to_decode_ms=" << (g_decodeFrames ? g_decodeLatencyMs / g_decodeFrames : 0.0)
+                       << " queue_dropped=" << g_decodeDropped << "\n";
+            g_videoLog.flush();
+            g_decodeFrames = 0;
+            g_decodeLatencyMs = 0.0;
+            g_decodeDropped = 0;
+            g_decodeWindowStart = now;
+        }
+    }
+
+    void ClearDecodeQueue() {
+        std::lock_guard<std::mutex> lock(g_decodeQueueMutex);
+        g_decodeQueue.clear();
+    }
+
+    void QueueLatestUpdate(PendingUpdate update) {
+        {
+            std::lock_guard<std::mutex> lock(g_decodeQueueMutex);
+            if (g_decodeQueue.size() >= 1) {
+                g_decodeQueue.pop_front();
+                std::lock_guard<std::mutex> metricsLock(g_videoLogMutex);
+                ++g_decodeDropped;
+            }
+            g_decodeQueue.push_back(std::move(update));
+        }
+        g_decodeQueueCv.notify_one();
+    }
+
+    bool PopUpdate(PendingUpdate& update) {
+        std::unique_lock<std::mutex> lock(g_decodeQueueMutex);
+        g_decodeQueueCv.wait_for(lock, std::chrono::milliseconds(100), [] {
+            return !g_decodeQueue.empty() || !g_isConnected || g_shouldStop;
+        });
+        if (g_decodeQueue.empty()) return false;
+        update = std::move(g_decodeQueue.front());
+        g_decodeQueue.pop_front();
+        return true;
+    }
+
+    void DecodeLoop() {
+        PendingUpdate update;
+        while (g_isConnected && !g_shouldStop) {
+            if (!PopUpdate(update)) continue;
+            for (const PendingRect& rect : update.rects) {
+                if (rect.kind == PendingRect::Kind::Jpeg) {
+                    RemoteWindow::UpdateFrame(rect.delta, rect.data.data(), static_cast<int>(rect.data.size()));
+                } else if (rect.kind == PendingRect::Kind::Raw) {
+                    RemoteWindow::UpdateRawFrame(rect.delta.x, rect.delta.y, rect.delta.width, rect.delta.height,
+                                                 reinterpret_cast<const uint32_t*>(rect.data.data()), false);
+                } else {
+                    std::vector<uint32_t> fill(static_cast<size_t>(rect.delta.width) * rect.delta.height, rect.solidColor);
+                    RemoteWindow::UpdateRawFrame(rect.delta.x, rect.delta.y, rect.delta.width, rect.delta.height,
+                                                 fill.data(), false);
+                }
+            }
+            if (!update.rects.empty()) {
+                RemoteWindow::PresentFrame();
+                LogVideoEvent("frame_presented", "decoded framebuffer update presented");
+            } else {
+                LogVideoEvent("empty_update_decoded", "update contained no supported rectangles");
+            }
+            RecordDecodeMetrics(update.receivedAtMs);
+            update.rects.clear();
+        }
+    }
 
     int g_serverWidth = 1920;
     int g_serverHeight = 1080;
     std::string g_serverDesktopName = "Remote VNC Desktop";
-
-    RfbClient::PacketLogCallback g_logCallback = nullptr;
 
     // TigerVNC CConnection State Machine (§7 RFC 6143)
     std::atomic<Rfb::RfbState> g_state(Rfb::RFBSTATE_UNINITIALISED);
@@ -26,14 +139,8 @@ namespace {
     // Chế độ tương thích (Raw Encoding) cho TightVNC / UltraVNC
     std::atomic<bool> g_compatibilityMode(false);
 
-    inline void LogPacket(const std::string&, const std::string&, size_t, const std::string&) {}
-
     void SetState(Rfb::RfbState newState) {
-        Rfb::RfbState oldState = g_state.exchange(newState, std::memory_order_acq_rel);
-        if (oldState != newState) {
-            LogPacket("STATE", Rfb::RfbStateToString(newState), 0,
-                      std::string("Chuyển trạng thái: ") + Rfb::RfbStateToString(oldState) + " -> " + Rfb::RfbStateToString(newState));
-        }
+        g_state.store(newState, std::memory_order_release);
     }
 
     bool PerformClientHandshake(std::string& outError) {
@@ -47,7 +154,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("RECV", "ProtocolVersion", 12, std::string(serverVer, 12));
 
         // 2. Gửi lại ProtocolVersion chuẩn RFB 003.008\n
         if (!g_client.SendRaw(Rfb::VERSION_3_8_STRING, (int)Rfb::VERSION_STRING_LENGTH)) {
@@ -55,7 +161,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "ProtocolVersion", 12, "RFB 003.008\\n");
 
         // State: RFBSTATE_SECURITY_TYPES (§7.1.2)
         SetState(Rfb::RFBSTATE_SECURITY_TYPES);
@@ -110,10 +215,6 @@ namespace {
             return false;
         }
 
-        std::stringstream ssSec;
-        ssSec << "Server hỗ trợ " << (int)numSecTypes << " kiểu bảo mật. Chọn None (1)";
-        LogPacket("RECV", "SecurityTypes", 1 + numSecTypes, ssSec.str());
-
         // Chọn kiểu bảo mật None (1)
         uint8_t chosenSec = (uint8_t)Rfb::SECURITY_NONE;
         if (!g_client.SendRaw((const char*)&chosenSec, 1)) {
@@ -121,7 +222,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "SecurityChoice", 1, "Chọn SECURITY_NONE (1)");
 
         // State: RFBSTATE_SECURITY (§7.1.3)
         SetState(Rfb::RFBSTATE_SECURITY);
@@ -149,7 +249,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("RECV", "SecurityResult", 4, "Xác thực thành công (OK 0)");
 
         // State: RFBSTATE_INITIALISATION (§7.3)
         SetState(Rfb::RFBSTATE_INITIALISATION);
@@ -162,7 +261,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "ClientInit", 1, "sharedFlag = 1 (Chia sẻ phiên)");
 
         // 6. Nhận ServerInit Header (24 bytes)
         Rfb::RfbServerInitHeader sInit;
@@ -192,26 +290,18 @@ namespace {
             g_serverDesktopName = nameBuf.data();
         }
 
-        std::stringstream ssInit;
-        ssInit << "Độ phân giải: " << g_serverWidth << "x" << g_serverHeight 
-               << ", Tên: '" << g_serverDesktopName << "'";
-        LogPacket("RECV", "ServerInit", sizeof(sInit) + nameLen, ssInit.str());
-
         // 7. Gửi SetEncodings
         std::vector<int32_t> encodings;
-        std::string encDesc;
         if (g_compatibilityMode.load(std::memory_order_acquire)) {
             // Chế độ tương thích tuyệt đối cho TightVNC, UltraVNC, RealVNC (Raw + DesktopSize)
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
-            encDesc = "Chế độ tương thích TightVNC: Raw (0), DesktopSize (-223)";
         } else {
             // Chế độ hiệu năng cao TurboJPEG cho PBL4 Client và TigerVNC (Q65 tiết kiệm băng thông)
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_TIGHT));
             encodings.push_back((int32_t)htonl((uint32_t)(Rfb::ENCODING_JPEG_QUALITY_0 + 6)));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
             encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
-            encDesc = "Hỗ trợ Tight/JPEG (Q65 tiết kiệm băng thông), Raw, DesktopSize";
         }
 
         uint16_t numEnc = (uint16_t)encodings.size();
@@ -229,7 +319,6 @@ namespace {
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        LogPacket("SEND", "SetEncodings", encPacket.size(), encDesc);
 
         // State: RFBSTATE_NORMAL (§7.5 & §7.6)
         SetState(Rfb::RFBSTATE_NORMAL);
@@ -237,23 +326,43 @@ namespace {
     }
 
     void WorkerLoop() {
+        struct WorkerDisconnectGuard {
+            ~WorkerDisconnectGuard() {
+                if (!g_shouldStop.load(std::memory_order_acquire)) {
+                    g_isConnected.store(false, std::memory_order_release);
+                    RfbClient::DisconnectCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(g_disconnectCbMutex);
+                        cb = g_disconnectCallback;
+                    }
+                    if (cb) {
+                        cb("Kênh hình ảnh RFB (Port 5900) bị ngắt kết nối.");
+                    }
+                }
+            }
+        } disconnectGuard;
+
         std::vector<char> jpegBuf;
         jpegBuf.reserve(512 * 1024);
 
         while (g_isConnected && !g_shouldStop) {
             uint8_t msgType = 0;
             if (!g_client.ReceiveExact((char*)&msgType, 1)) {
+                LogVideoEvent("rfb_receive_stopped", "socket closed or failed while waiting for server message");
                 break;
             }
 
             switch (msgType) {
                 case Rfb::SERVER_FRAMEBUFFER_UPDATE: {
+                    PendingUpdate update;
+                    update.receivedAtMs = GetTickCount64();
                     uint8_t pad = 0;
                     uint16_t numRects = 0;
                     if (!g_client.ReceiveExact((char*)&pad, 1) || !g_client.ReceiveExact((char*)&numRects, 2)) {
                         return;
                     }
                     numRects = ntohs(numRects);
+                    LogVideoEvent("framebuffer_update_received", "rect_count=" + std::to_string(numRects));
 
                     for (uint16_t i = 0; i < numRects; ++i) {
                         Rfb::RfbRectangleHeader rectHdr;
@@ -266,14 +375,15 @@ namespace {
                         uint16_t rw = ntohs(rectHdr.width);
                         uint16_t rh = ntohs(rectHdr.height);
                         int32_t enc = (int32_t)ntohl((uint32_t)rectHdr.encodingType);
+                        LogVideoEvent("framebuffer_rectangle",
+                                      "encoding=" + std::to_string(enc) + " x=" + std::to_string(rx) +
+                                      " y=" + std::to_string(ry) + " w=" + std::to_string(rw) +
+                                      " h=" + std::to_string(rh));
 
                         if (enc == Rfb::ENCODING_DESKTOP_SIZE) {
                             // Cập nhật lại kích thước desktop nếu server thay đổi độ phân giải
                             g_serverWidth = (int)rw;
                             g_serverHeight = (int)rh;
-                            std::stringstream ss;
-                            ss << "Kích thước Desktop cập nhật: " << rw << "x" << rh;
-                            LogPacket("RECV", "DesktopSize", 0, ss.str());
                         } else if (enc == Rfb::ENCODING_TIGHT) {
                             // Đọc 1 byte Compression Control
                             uint8_t compCtrl = 0;
@@ -288,12 +398,11 @@ namespace {
                                     return;
                                 }
                                 uint32_t color = 0xFF000000 | ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
-                                std::vector<uint32_t> fillBuf((size_t)rw * rh, color);
-                                RemoteWindow::UpdateRawFrame((int)rx, (int)ry, (int)rw, (int)rh, fillBuf.data(), false);
-
-                                std::stringstream ss;
-                                ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/Fill Solid Color";
-                                LogPacket("RECV", "FramebufferUpdate", 3, ss.str());
+                                PendingRect rect;
+                                rect.kind = PendingRect::Kind::Solid;
+                                rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                                rect.solidColor = color;
+                                update.rects.push_back(std::move(rect));
                             } else if ((compCtrl & 0xF0) == 0x90) {
                                 // Tight JPEG (compCtrl 0x90)
                                 uint32_t jpegLen = 0;
@@ -317,19 +426,14 @@ namespace {
                                     jpegBuf.resize(jpegLen);
                                     if (!g_client.ReceiveExact(jpegBuf.data(), (int)jpegLen)) return;
 
-                                    Protocol::VideoDeltaHeader delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
-                                    RemoteWindow::UpdateFrame(delta, jpegBuf.data(), (int)jpegLen);
-
-                                    std::stringstream ss;
-                                    ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Tight/JPEG " << (jpegLen / 1024) << "KB";
-                                    LogPacket("RECV", "FramebufferUpdate", jpegLen, ss.str());
+                                    PendingRect rect;
+                                    rect.kind = PendingRect::Kind::Jpeg;
+                                    rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                                    rect.data.assign(jpegBuf.begin(), jpegBuf.begin() + jpegLen);
+                                    update.rects.push_back(std::move(rect));
                                 }
                             } else {
                                 // Server đang gửi định dạng nén zlib/palette (TightVNC)
-                                std::stringstream ss;
-                                ss << "Server gửi nén zlib (compCtrl=0x" << std::hex << (int)compCtrl << "). "
-                                   << "Hãy tích chọn 'Tương thích TightVNC (Raw)' khi kết nối!";
-                                LogPacket("WARN", "TightZlibUnsupported", 1, ss.str());
                                 return;
                             }
                         } else if (enc == Rfb::ENCODING_RAW) {
@@ -341,19 +445,20 @@ namespace {
                             std::vector<char> rawPixels(rawBytes);
                             if (!g_client.ReceiveExact(rawPixels.data(), (int)rawBytes)) return;
 
-                            RemoteWindow::UpdateRawFrame((int)rx, (int)ry, (int)rw, (int)rh, (const uint32_t*)rawPixels.data(), false);
-
-                            std::stringstream ss;
-                            ss << "Rect=(" << rx << "," << ry << " " << rw << "x" << rh << ") Raw " << (rawBytes / 1024) << "KB";
-                            LogPacket("RECV", "FramebufferUpdate", rawBytes, ss.str());
+                            PendingRect rect;
+                            rect.kind = PendingRect::Kind::Raw;
+                            rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                            rect.data = std::move(rawPixels);
+                            update.rects.push_back(std::move(rect));
                         }
                     }
 
-                    // Sau khi đã gom đủ toàn bộ các rectangles trong FramebufferUpdate:
-                    // Render frame hoàn chỉnh lên màn hình duy nhất 1 lần (loại bỏ hiện tượng quét mành từ trên xuống)
-                    RemoteWindow::PresentFrame();
+                    // Queue giới hạn 1 frame: ưu tiên frame mới nhất để tránh tích lũy độ trễ.
+                    const size_t queuedRectCount = update.rects.size();
+                    QueueLatestUpdate(std::move(update));
+                    LogVideoEvent("framebuffer_update_queued", "rect_count=" + std::to_string(queuedRectCount));
 
-                    // Tiếp tục gửi FramebufferUpdateRequest để yêu cầu frame tiếp theo
+                    // Tiếp tục gửi FramebufferUpdateRequest để yêu cầu frame tiếp theo.
                     RfbClient::RequestUpdate(true);
                     break;
                 }
@@ -415,17 +520,32 @@ namespace RfbClient {
         if (g_workerThread.joinable()) return;
 
         g_shouldStop.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(g_videoLogMutex);
+            g_videoLog.open("Manager_video_diagnostic.log", std::ios::out | std::ios::trunc);
+            g_decodeWindowStart = GetTickCount64();
+            g_decodeFrames = 0;
+            g_decodeLatencyMs = 0.0;
+            g_decodeDropped = 0;
+            g_videoEventCounts.clear();
+        }
+        LogVideoEvent("rfb_decode_started", "worker and decoder threads starting; initial full update requested");
+        ClearDecodeQueue();
         g_workerThread = std::thread(WorkerLoop);
+        g_decodeThread = std::thread(DecodeLoop);
 
         // Yêu cầu khung hình đầy đủ (non-incremental = false) ngay khi RemoteWindow đã sẵn sàng
         RequestUpdate(false);
+        // Gối đầu thêm 1 request incremental để duy trì pipeline 2-frame khi mạng có độ trễ
+        if (!g_compatibilityMode.load(std::memory_order_acquire)) {
+            RequestUpdate(true);
+        }
     }
 
     void Disconnect() {
-        if (!g_isConnected) return;
-
         g_shouldStop.store(true, std::memory_order_release);
         g_isConnected.store(false, std::memory_order_release);
+        g_decodeQueueCv.notify_all();
         SetState(Rfb::RFBSTATE_UNINITIALISED);
 
         g_client.Close();
@@ -433,6 +553,20 @@ namespace RfbClient {
         if (g_workerThread.joinable()) {
             g_workerThread.join();
         }
+        g_decodeQueueCv.notify_all();
+        if (g_decodeThread.joinable()) {
+            g_decodeThread.join();
+        }
+        ClearDecodeQueue();
+        {
+            std::lock_guard<std::mutex> lock(g_videoLogMutex);
+            if (g_videoLog.is_open()) g_videoLog.close();
+        }
+    }
+
+    void SetDisconnectCallback(DisconnectCallback cb) {
+        std::lock_guard<std::mutex> lock(g_disconnectCbMutex);
+        g_disconnectCallback = std::move(cb);
     }
 
     bool IsConnected() {
@@ -472,6 +606,7 @@ namespace RfbClient {
 
     void RequestUpdate(bool incremental) {
         if (!g_isConnected) return;
+        if (!incremental) LogVideoEvent("full_update_requested", "initial/non-incremental framebuffer request");
 
         Rfb::RfbFramebufferUpdateReq req;
         req.messageType = Rfb::CLIENT_FRAMEBUFFER_UPDATE_REQUEST;
@@ -482,10 +617,6 @@ namespace RfbClient {
         req.height = htons((uint16_t)g_serverHeight);
 
         g_client.SendRaw((const char*)&req, sizeof(req));
-    }
-
-    void SetPacketLogCallback(PacketLogCallback cb) {
-        g_logCallback = cb;
     }
 
     void SetCompatibilityMode(bool enableRawOnly) {

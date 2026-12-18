@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <cassert>
 #include <cstring>
+#include <fstream>
+#include <cstdio>
 
 #include "../Shared/Protocol.h"
 #include "../Client/System/InputInjector.h"
 #include "../Client/Media/ScreenCapture.h"
+#include "../Client/Core/Diagnostics.h"
 
 namespace {
     int g_totalTests = 0;
@@ -38,6 +41,26 @@ namespace {
 }
 
 // ======================================================================
+// GROUP 0: File-Based Diagnostics
+// ======================================================================
+void TestDiagnosticEventsAreWrittenToFile() {
+    PrintBanner("GROUP 0: File-Based Diagnostics");
+    const char* logPath = "Diagnostics_test.log";
+    std::remove(logPath);
+    Diagnostics::Initialize("--diagnostic", logPath);
+    Diagnostics::LogEvent("TEST_STAGE", "diagnostic_event_visible");
+    Diagnostics::Shutdown();
+
+    std::ifstream log(logPath);
+    std::string contents((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+    const bool recorded = contents.find("TEST_STAGE") != std::string::npos &&
+                          contents.find("diagnostic_event_visible") != std::string::npos;
+    ReportResult("0.1 Diagnostic events reach file", recorded,
+                 recorded ? "Stage and detail found in log" : "Event missing from diagnostic log");
+    std::remove(logPath);
+}
+
+// ======================================================================
 // GROUP 1: Protocol Packet Serialization & Struct Memory Packing
 // ======================================================================
 void TestProtocolPacketPacking() {
@@ -57,14 +80,7 @@ void TestProtocolPacketPacking() {
                      "Size: " + std::to_string(size) + " byte");
     }
 
-    // 1.3 VideoConfigPayload packing
-    {
-        size_t size = sizeof(Protocol::VideoConfigPayload);
-        ReportResult("1.3 VideoConfigPayload 2-Byte Size", size == 2,
-                     "Size: " + std::to_string(size) + " bytes (1-byte preset + 1-byte fps)");
-    }
-
-    // 1.4 FileChunkHeader packing (4-byte index + 4-byte len = 8 bytes)
+    // 1.3 FileChunkHeader packing (4-byte index + 4-byte len = 8 bytes)
     {
         size_t size = sizeof(Protocol::FileChunkHeader);
         ReportResult("1.4 FileChunkHeader 8-Byte Size", size == 8,
@@ -95,16 +111,14 @@ void TestSpecialActionSerialization() {
 
     // 2.1 Enum values match specification
     {
-        bool e1 = (Protocol::ACTION_CTRL_ALT_DEL == 1);
         bool e2 = (Protocol::ACTION_WIN_KEY == 2);
-        bool e3 = (Protocol::ACTION_LOCK_SCREEN == 3);
-        ReportResult("2.1 Action Enums Specification Match", e1 && e2 && e3,
-                     "CAD=1, WIN_KEY=2, LOCK_SCREEN=3");
+        ReportResult("2.1 Action Enums Specification Match", e2,
+                     "WIN_KEY=2");
     }
 
     // 2.2 Serialization and deserialization roundtrip
     {
-        Protocol::SpecialActionPayload original = { Protocol::ACTION_CTRL_ALT_DEL };
+        Protocol::SpecialActionPayload original = { Protocol::ACTION_WIN_KEY };
         std::vector<char> buffer(sizeof(original));
         memcpy(buffer.data(), &original, sizeof(original));
 
@@ -113,39 +127,6 @@ void TestSpecialActionSerialization() {
 
         ReportResult("2.2 SpecialAction Serialization Roundtrip", decoded.actionType == original.actionType,
                      "Encoded type: " + std::to_string(original.actionType) + " -> Decoded: " + std::to_string(decoded.actionType));
-    }
-}
-
-// ======================================================================
-// GROUP 3: Dynamic Video Quality Config & FPS Presets
-// ======================================================================
-void TestVideoQualityPresets() {
-    PrintBanner("GROUP 3: Video Quality Config & Presets");
-
-    // 3.1 Quality Presets Enum Mapping
-    {
-        bool q0 = (Protocol::QUALITY_AUTO == 0);
-        bool q1 = (Protocol::QUALITY_LOW == 1);
-        bool q2 = (Protocol::QUALITY_BALANCED == 2);
-        bool q3 = (Protocol::QUALITY_HIGH == 3);
-        ReportResult("3.1 Quality Presets Enum Constants", q0 && q1 && q2 && q3,
-                     "AUTO=0, LOW=1, BALANCED=2, HIGH=3");
-    }
-
-    // 3.2 Locked quality & FPS verification (BALANCED @ 30 FPS)
-    {
-        ScreenCapture::SetVideoConfig(Protocol::QUALITY_LOW, 15);
-        uint8_t p1 = ScreenCapture::GetQualityPreset();
-        uint8_t fps1 = ScreenCapture::GetTargetFps();
-
-        ScreenCapture::SetVideoConfig(Protocol::QUALITY_HIGH, 60);
-        uint8_t p2 = ScreenCapture::GetQualityPreset();
-        uint8_t fps2 = ScreenCapture::GetTargetFps();
-
-        ReportResult("3.2 Locked BALANCED Quality & 30 FPS",
-                     p1 == Protocol::QUALITY_BALANCED && fps1 == 30 &&
-                     p2 == Protocol::QUALITY_BALANCED && fps2 == 30,
-                     "Preset locked to QUALITY_BALANCED and FPS locked to 30");
     }
 }
 
@@ -206,9 +187,9 @@ int main() {
     std::cout << "  LANREMOTE - OVERLAY TOOLBAR & REMOTE FEATURES TEST SUITE (M4)\n";
     std::cout << "======================================================================\n";
 
+    TestDiagnosticEventsAreWrittenToFile();
     TestProtocolPacketPacking();
     TestSpecialActionSerialization();
-    TestVideoQualityPresets();
     TestFullscreenStyleTransformations();
     TestInputInjectionSafety();
 
