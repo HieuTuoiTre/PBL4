@@ -1,6 +1,7 @@
 #include "FileExplorerWindow.h"
 #include "UiIcons.h"
 
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/Utils.h"
 #include "../../Shared/CRC32.h"
 #include "../../Shared/PathSanitizer.h"
@@ -1640,13 +1641,17 @@ namespace FileExplorerWindow {
         g_client = client;
         if (!g_hFileWnd) {
 
-            WNDCLASSW wc = {};
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(WNDCLASSEXW);
             wc.lpfnWndProc = FileWndProc;
+            wc.hInstance = GetModuleHandleW(NULL);
             wc.lpszClassName = L"FileExpClass";
             if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
             wc.hbrBackground = g_hBgBrush;
             wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-            RegisterClassW(&wc);
+            wc.hIcon = LoadAppIcon(wc.hInstance, false);
+            wc.hIconSm = LoadAppIcon(wc.hInstance, true);
+            RegisterClassExW(&wc);
 
             float scale = 1.0f;
             HDC screenDc = GetDC(NULL);

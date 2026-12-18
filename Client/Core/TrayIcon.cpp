@@ -1,4 +1,5 @@
 #include "TrayIcon.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/ClipboardManager.h"
 #include "SessionManager.h"
 #include <shellapi.h>
@@ -71,8 +72,7 @@ namespace TrayIcon {
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
         g_nid.uCallbackMessage = WM_TRAYICON; // Nhận sự kiện chuột qua mã thông điệp này
         
-        // Tạm thời dùng icon ứng dụng mặc định của hệ điều hành
-        g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION); 
+        g_nid.hIcon = LoadAppIcon(hInstance, true);
         wcscpy_s(g_nid.szTip, L"Remote Desktop Client"); // Dòng chữ hiện ra khi rê chuột vào icon
         wcscpy_s(g_nid.szInfoTitle, L"Remote Desktop Client");
         wcscpy_s(g_nid.szInfo, L"Client đang chạy ngầm sẵn sàng kết nối.");

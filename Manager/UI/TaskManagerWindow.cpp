@@ -1,5 +1,6 @@
 #include "TaskManagerWindow.h"
 #include "UiIcons.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/Utils.h"
 #include <commctrl.h>
 #include <gdiplus.h>
@@ -1013,13 +1014,17 @@ namespace TaskManagerWindow {
         }
         g_client = client;
         if (!g_hTaskWnd) {
-            WNDCLASSW wc = {};
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(WNDCLASSEXW);
             wc.lpfnWndProc = TaskWndProc;
+            wc.hInstance = GetModuleHandleW(NULL);
             wc.lpszClassName = L"TaskClassW";
             if (!g_hBgBrush) g_hBgBrush = CreateSolidBrush(RGB(241, 245, 249));
             wc.hbrBackground = g_hBgBrush;
             wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-            RegisterClassW(&wc);
+            wc.hIcon = LoadAppIcon(wc.hInstance, false);
+            wc.hIconSm = LoadAppIcon(wc.hInstance, true);
+            RegisterClassExW(&wc);
 
             float scale = 1.0f;
             HDC screenDc = GetDC(NULL);
