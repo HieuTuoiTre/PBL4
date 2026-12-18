@@ -6,6 +6,7 @@
 #include "ChatWindow.h"
 #include "../Core/RfbClientSession.h"
 #include "../Media/AudioPlayer.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/ClipboardManager.h"
 #include "../../Shared/Utils.h"
 #include <gdiplus.h>
@@ -1651,13 +1652,16 @@ namespace RemoteWindow {
 
         static HBRUSH s_darkBrush = CreateSolidBrush(RGB(18, 19, 23));
 
-        WNDCLASSW wc = {};
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         wc.hbrBackground = s_darkBrush;
         wc.lpszClassName = L"MgrWindow";
-        RegisterClassW(&wc);
+        wc.hIcon = LoadAppIcon(hInst, false);
+        wc.hIconSm = LoadAppIcon(hInst, true);
+        RegisterClassExW(&wc);
 
         WNDCLASSW vc = {};
         vc.lpfnWndProc = VideoWndProc;

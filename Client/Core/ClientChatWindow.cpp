@@ -1,4 +1,5 @@
 #include "ClientChatWindow.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/Utils.h"
 #include <gdiplus.h>
 #include <objidl.h>
@@ -704,11 +705,15 @@ namespace {
     void ChatUIThreadProc() {
         g_uiThreadId = GetCurrentThreadId();
 
-        WNDCLASSW wc = {};
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc = ClientChatWndProc;
+        wc.hInstance = GetModuleHandleW(NULL);
         wc.lpszClassName = L"ClientChatClassW";
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        RegisterClassW(&wc);
+        wc.hIcon = LoadAppIcon(wc.hInstance, false);
+        wc.hIconSm = LoadAppIcon(wc.hInstance, true);
+        RegisterClassExW(&wc);
 
         float scale = 1.0f;
         HDC hdc = GetDC(NULL);

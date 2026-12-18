@@ -1,5 +1,6 @@
 #include "ChatWindow.h"
 #include "UiIcons.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/Utils.h"
 #include <gdiplus.h>
 #include <commctrl.h>
@@ -429,11 +430,15 @@ namespace ChatWindow {
         if (g_hParentWnd) InvalidateRect(g_hParentWnd, NULL, FALSE);
 
         if (!g_hChatWnd || !IsWindow(g_hChatWnd)) {
-            WNDCLASSW wc = {};
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(WNDCLASSEXW);
             wc.lpfnWndProc = ChatWndProc;
+            wc.hInstance = GetModuleHandleW(NULL);
             wc.lpszClassName = L"ManagerChatClassW";
             wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-            RegisterClassW(&wc);
+            wc.hIcon = LoadAppIcon(wc.hInstance, false);
+            wc.hIconSm = LoadAppIcon(wc.hInstance, true);
+            RegisterClassExW(&wc);
 
             float scale = 1.0f;
             HDC hdc = GetDC(NULL);

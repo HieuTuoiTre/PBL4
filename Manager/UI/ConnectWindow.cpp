@@ -2,6 +2,7 @@
 #include "UiIcons.h"
 #include "../Core/DiscoveryScanner.h"
 #include "../Core/RfbClientSession.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/Utils.h"
 
 #include <commctrl.h>
@@ -1235,14 +1236,17 @@ namespace ConnectWindow {
         g_userManuallyEditedIp = false;
         g_dpiScale = GetDpiScale(NULL);
 
-        WNDCLASSW wc = {};
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc = ConnectWndProc;
         wc.hInstance = hInstance;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
         wc.hbrBackground = NULL;
         wc.lpszClassName = L"LanRemoteConnectWnd";
+        wc.hIcon = LoadAppIcon(hInstance, false);
+        wc.hIconSm = LoadAppIcon(hInstance, true);
 
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         int targetClientW = SC(780.0f);
         int targetClientH = SC(492.0f);

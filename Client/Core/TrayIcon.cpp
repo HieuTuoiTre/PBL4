@@ -1,4 +1,5 @@
 #include "TrayIcon.h"
+#include "../../Shared/AppIcon.h"
 #include "../../Shared/ClipboardManager.h"
 #include "SessionManager.h"
 #include <shellapi.h>
@@ -71,12 +72,12 @@ namespace TrayIcon {
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
         g_nid.uCallbackMessage = WM_TRAYICON; // Nhận sự kiện chuột qua mã thông điệp này
         
-        // Tạm thời dùng icon ứng dụng mặc định của hệ điều hành
-        g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION); 
+        g_nid.hIcon = LoadAppIcon(hInstance, true);
         wcscpy_s(g_nid.szTip, L"Remote Desktop Client"); // Dòng chữ hiện ra khi rê chuột vào icon
         wcscpy_s(g_nid.szInfoTitle, L"Remote Desktop Client");
         wcscpy_s(g_nid.szInfo, L"Client đang chạy ngầm sẵn sàng kết nối.");
-        g_nid.dwInfoFlags = NIIF_INFO;
+        g_nid.hBalloonIcon = LoadAppIcon(hInstance, false);
+        g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
 
         // Gọi API nạp icon xuống khay hệ thống
         if (!Shell_NotifyIconW(NIM_ADD, &g_nid)) {
@@ -113,7 +114,8 @@ namespace TrayIcon {
         std::wstring infoW = L"Mã PIN kết nối mới của bạn: " + std::wstring(g_currentPin.begin(), g_currentPin.end()) +
                              L"\nHãy nhập mã này trên máy Manager để kết nối.";
         wcsncpy_s(g_nid.szInfo, infoW.c_str(), sizeof(g_nid.szInfo) / sizeof(wchar_t) - 1);
-        g_nid.dwInfoFlags = NIIF_INFO;
+        g_nid.hBalloonIcon = LoadAppIcon(GetModuleHandleW(NULL), false);
+        g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
 
