@@ -1,13 +1,24 @@
 #include "PathSanitizer.h"
 #include <algorithm>
 #include <cctype>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
     // Kiểm tra tên thiết bị đặc biệt của Windows (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
     bool IsWindowsReservedName(const std::string& component) {
         if (component.empty()) return false;
-        size_t dotPos = component.find('.');
-        std::string stem = (dotPos == std::string::npos) ? component : component.substr(0, dotPos);
+        std::string trimmed = component;
+        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '.')) {
+            trimmed.pop_back();
+        }
+        if (trimmed.empty()) return false;
+        size_t dotPos = trimmed.find('.');
+        std::string stem = (dotPos == std::string::npos) ? trimmed : trimmed.substr(0, dotPos);
+        while (!stem.empty() && stem.back() == ' ') {
+            stem.pop_back();
+        }
         for (char& ch : stem) {
             ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         }
@@ -15,6 +26,37 @@ namespace {
         if (stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0)) {
             if (stem[3] >= '1' && stem[3] <= '9') return true;
         }
+        return false;
+    }
+
+    // Kiểm tra Junction / Symbolic Link (reparse point) trên Windows
+    bool HasReparsePointComponent(const std::filesystem::path& baseDir, const std::filesystem::path& candidatePath) {
+#if defined(_WIN32)
+        std::error_code ec;
+        std::filesystem::path absBase = std::filesystem::absolute(baseDir, ec);
+        std::filesystem::path absCand = std::filesystem::absolute(candidatePath, ec);
+        std::filesystem::path rel = absCand.lexically_relative(absBase);
+
+        std::filesystem::path current = absBase;
+        auto checkOne = [](const std::filesystem::path& p) -> bool {
+            DWORD attrs = GetFileAttributesW(p.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                return true;
+            }
+            return false;
+        };
+
+        if (checkOne(current)) return true;
+        for (const auto& part : rel) {
+            if (part.empty() || part == ".") continue;
+            if (part == "..") return true;
+            current /= part;
+            if (checkOne(current)) return true;
+        }
+#else
+        (void)baseDir;
+        (void)candidatePath;
+#endif
         return false;
     }
 
@@ -41,9 +83,19 @@ namespace PathSanitizer {
     bool IsSafeRelativePath(const std::string& relativePath) {
         if (relativePath.empty()) return false;
 
-        // Từ chối ký tự null hoặc ký tự không in được nguy hiểm
+        // Từ chối ký tự null, ký tự điều khiển hoặc ký tự tên tệp bất hợp pháp trên Windows
         for (char c : relativePath) {
-            if (c == '\0' || c == '\r' || c == '\n') return false;
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+                return false;
+            }
+        }
+
+        // Chặn tuyệt đối đường dẫn UNC / device path (\\server\share, \\?\, \\.\)
+        if (relativePath.size() >= 2 &&
+            ((relativePath[0] == '\\' && relativePath[1] == '\\') ||
+             (relativePath[0] == '/' && relativePath[1] == '/'))) {
+            return false;
         }
 
         // Thay thế ký tự phân cách ngược '\' thành '/'
@@ -51,7 +103,7 @@ namespace PathSanitizer {
         std::replace(normalized.begin(), normalized.end(), '\\', '/');
 
         // Không được bắt đầu bằng '/' hoặc chứa '//'
-        if (normalized.front() == '/') return false;
+        if (normalized.front() == '/' || normalized.find("//") != std::string::npos) return false;
 
         // Không được chứa drive letter như "C:"
         if (normalized.size() >= 2 && normalized[1] == ':') return false;
@@ -144,6 +196,11 @@ namespace PathSanitizer {
 
             std::filesystem::path normRel = std::filesystem::u8path(relativePath);
             std::filesystem::path candidate = basePath / normRel;
+
+            // Chặn Junction / Symbolic Link (reparse point) trong đường dẫn
+            if (HasReparsePointComponent(basePath, candidate)) {
+                return false;
+            }
 
             // Kiểm tra containment tuyệt đối
             if (!IsPathContained(basePath, candidate)) {

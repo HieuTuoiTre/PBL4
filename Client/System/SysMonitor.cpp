@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <algorithm>
+#include <cctype>
 #include "SysMonitor.h"
 
 namespace {
@@ -15,27 +17,38 @@ namespace {
         return (((uint64_t)ft.dwHighDateTime) << 32) | ((uint64_t)ft.dwLowDateTime);
     }
 
-    // Kích hoạt đặc quyền SeDebugPrivilege để có thể kết thúc tiến trình khi cần
-    void EnableDebugPrivilege() {
-        HANDLE hToken = NULL;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
-            TOKEN_PRIVILEGES tp;
-            LUID luid;
-            if (LookupPrivilegeValue(NULL, SE_DEBUG_NAME, &luid)) {
-                tp.PrivilegeCount = 1;
-                tp.Privileges[0].Luid = luid;
-                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
-            }
-            CloseHandle(hToken);
+    std::string ToLowerAscii(std::string s) {
+        for (char& ch : s) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
+        return s;
+    }
+
+    std::string LookupProcessExeName(uint32_t pid) {
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap == INVALID_HANDLE_VALUE) return "";
+        PROCESSENTRY32W pe = {};
+        pe.dwSize = sizeof(pe);
+        std::string foundName;
+        if (Process32FirstW(hSnap, &pe)) {
+            do {
+                if (pe.th32ProcessID == pid) {
+                    char utf8Buf[MAX_PATH * 3] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, utf8Buf, sizeof(utf8Buf) - 1, NULL, NULL);
+                    foundName = utf8Buf;
+                    break;
+                }
+            } while (Process32NextW(hSnap, &pe));
+        }
+        CloseHandle(hSnap);
+        return foundName;
     }
 }
 
 namespace SysMonitor {
 
     void Initialize() {
-        EnableDebugPrivilege();
+        // Tuân thủ nguyên tắc đặc quyền tối thiểu: không tự động bật SeDebugPrivilege
         // Lấy mốc thời gian CPU hiện tại lưu vào biến toàn cục
         GetSystemTimes(&g_prevIdleTime, &g_prevKernelTime, &g_prevUserTime);
         g_isInitialized = true;
@@ -145,20 +158,65 @@ namespace SysMonitor {
         return processList;
     }
 
+    bool IsProtectedProcessName(const std::string& exeName) {
+        if (exeName.empty()) return false;
+        std::string lower = ToLowerAscii(exeName);
+        static const char* const kProtected[] = {
+            "system idle process", "system", "registry", "memory compression",
+            "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
+            "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe",
+            "dwm.exe", "fontdrvhost.exe", "sihost.exe", "explorer.exe",
+            "taskhostw.exe", "ctfmon.exe", "conhost.exe", "audiodg.exe",
+            "spoolsv.exe", "msmpeng.exe", "securityhealthservice.exe",
+            "client.exe"
+        };
+        for (const char* name : kProtected) {
+            if (lower == name) return true;
+        }
+        return false;
+    }
+
+    bool IsProtectedProcess(uint32_t pid, std::string* outReason) {
+        if (pid <= 4) {
+            if (outReason) *outReason = "system_core_pid";
+            return true;
+        }
+        if (pid == GetCurrentProcessId()) {
+            if (outReason) *outReason = "self_process";
+            return true;
+        }
+        std::string exeName = LookupProcessExeName(pid);
+        if (IsProtectedProcessName(exeName)) {
+            if (outReason) *outReason = "protected_name:" + exeName;
+            return true;
+        }
+        return false;
+    }
+
+    bool IsRunningAsAdmin() {
+        BOOL isAdmin = FALSE;
+        PSID adminGroup = NULL;
+        SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+        if (AllocateAndInitializeSid(&ntAuthority, 2,
+                                     SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                     0, 0, 0, 0, 0, 0, &adminGroup)) {
+            CheckTokenMembership(NULL, adminGroup, &isAdmin);
+            FreeSid(adminGroup);
+        }
+        return isAdmin != FALSE;
+    }
+
     // ==========================================
-    // 5. BUỘC DỪNG TIẾN TRÌNH THEO PID
+    // 5. BUỘC DỪNG TIẾN TRÌNH THEO PID (ĐẶC QUYỀN TỐI THIỂU)
     // ==========================================
     bool KillProcess(uint32_t pid) {
-        // Chặn không cho phép tắt tiến trình hiện tại hoặc tiến trình cốt lõi của hệ thống (PID 0: Idle, PID 4: System)
-        if (pid <= 4 || pid == GetCurrentProcessId()) return false;
+        if (IsProtectedProcess(pid)) return false;
 
+        // Chỉ xin quyền tối thiểu PROCESS_TERMINATE, không fallback sang PROCESS_ALL_ACCESS
         HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-        if (hProcess == NULL) {
-            hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-        }
         if (hProcess == NULL) return false;
-        
-        bool result = TerminateProcess(hProcess, 0);
+
+        bool result = TerminateProcess(hProcess, 0) != FALSE;
         CloseHandle(hProcess);
         return result;
     }

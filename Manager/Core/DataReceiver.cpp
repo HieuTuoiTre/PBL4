@@ -187,12 +187,9 @@ namespace {
             }
 
             if (hdr.type == Protocol::MSG_ENCRYPTED_CONTROL) {
-                uint8_t key[Crypto::KEY_SIZE];
-                if (!client->CopySessionKey(key)) break;
-
                 Protocol::PacketHeader innerHdr;
-                bool unwrapOk = ControlEnvelope::UnwrapPacket(key, (const uint8_t*)rawBuf.data(), hdr.size, innerHdr, plainPayload);
-                std::memset(key, 0, sizeof(key));
+                bool unwrapOk = client->UnwrapReceivedEncrypted(
+                    (const uint8_t*)rawBuf.data(), hdr.size, innerHdr, plainPayload);
                 if (!unwrapOk) {
                     break;
                 }
@@ -251,7 +248,9 @@ namespace {
         if (!client) return;
         Protocol::PacketHeader hdr;
         std::vector<char> buf;
+        std::vector<uint8_t> plainPayload;
         buf.reserve(8192);
+        plainPayload.reserve(8192);
 
         while (g_isRunning && client->ReceiveExact((char*)&hdr, sizeof(hdr))) {
             if (hdr.size == 0) continue;
@@ -260,7 +259,21 @@ namespace {
             buf.resize(hdr.size);
             if (!client->ReceiveExact(buf.data(), (int)hdr.size)) break;
 
-            if (hdr.type == Protocol::MSG_AUDIO_CHUNK) {
+            if (hdr.type == Protocol::MSG_ENCRYPTED_CONTROL) {
+                Protocol::PacketHeader innerHdr;
+                if (!client->UnwrapReceivedEncrypted(reinterpret_cast<const uint8_t*>(buf.data()),
+                                                     hdr.size, innerHdr, plainPayload)) {
+                    break;
+                }
+                if (innerHdr.type == Protocol::MSG_AUDIO_CHUNK && innerHdr.size > 0 &&
+                    Protocol::ValidatePacketSize(innerHdr.type, innerHdr.size)) {
+                    AudioPlayer::PlayChunk(reinterpret_cast<const char*>(plainPayload.data()), static_cast<int>(innerHdr.size));
+                }
+            } else if (hdr.type == Protocol::MSG_AUDIO_CHUNK) {
+                // Chống hạ cấp gói âm thanh rõ khi kênh đã kích hoạt mã hóa
+                if (client->HasSessionKey()) {
+                    break;
+                }
                 AudioPlayer::PlayChunk(buf.data(), (int)hdr.size);
             }
         }

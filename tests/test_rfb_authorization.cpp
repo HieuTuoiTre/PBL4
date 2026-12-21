@@ -18,6 +18,7 @@ int main() {
     const int TEST_PORT = 5904;
     // Clear any previous authorization
     SessionManager::RevokeAuthorizedPeer();
+    RfbServer::SetAllowPlainVnc(true);
 
     if (!RfbServer::Start(TEST_PORT, "Authorization Test")) {
         std::cerr << "[FAIL] Cannot start RFB server\n";

@@ -63,6 +63,13 @@ namespace RfbClient {
     void RequestUpdate(bool incremental = true);
 
     /**
+     * @brief Configures ChaCha20-Poly1305 AEAD media encryption (SECURITY_LANREMOTE_AEAD)
+     *        bound to the authenticated TCP 8080 session.
+     */
+    void SetMediaEncryption(const uint8_t rfbKey[32], const uint8_t mediaToken[32]);
+    void ClearMediaEncryption();
+
+    /**
      * @brief Sets compatibility mode (Raw Encoding) for generic VNC servers like TightVNC.
      */
     void SetCompatibilityMode(bool enableRawOnly);

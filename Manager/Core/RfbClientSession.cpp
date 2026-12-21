@@ -138,6 +138,10 @@ namespace {
 
     // Chế độ tương thích (Raw Encoding) cho TightVNC / UltraVNC
     std::atomic<bool> g_compatibilityMode(false);
+    std::mutex g_mediaKeyMutex;
+    uint8_t g_rfbKey[Crypto::KEY_SIZE] = {0};
+    uint8_t g_mediaToken[Crypto::KEY_SIZE] = {0};
+    bool g_hasMediaKey = false;
 
     void SetState(Rfb::RfbState newState) {
         g_state.store(newState, std::memory_order_release);
@@ -196,31 +200,80 @@ namespace {
             return false;
         }
 
-        // Kiểm tra xem Server có hỗ trợ SECURITY_NONE (1) hay không
-        bool hasNone = false;
-        for (uint8_t st : secList) {
-            if (st == (uint8_t)Rfb::SECURITY_NONE) {
-                hasNone = true;
-                break;
+        // Kiểm tra & đàm phán Security Type (ưu tiên SECURITY_LANREMOTE_AEAD khi có khóa phiên 8080)
+        uint8_t rfbKeyCopy[Crypto::KEY_SIZE] = {0};
+        uint8_t mediaTokCopy[Crypto::KEY_SIZE] = {0};
+        bool useAead = false;
+        if (!g_compatibilityMode.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(g_mediaKeyMutex);
+            if (g_hasMediaKey) {
+                std::memcpy(rfbKeyCopy, g_rfbKey, Crypto::KEY_SIZE);
+                std::memcpy(mediaTokCopy, g_mediaToken, Crypto::KEY_SIZE);
+                useAead = true;
             }
         }
 
-        if (!hasNone) {
-            outError = "VNC Server (ví dụ TigerVNC) đang yêu cầu mật khẩu bảo mật (VncAuth / VeNCrypt)!\n\n"
-                       "Để kết nối thành công với Manager:\n"
-                       "1. Mở cấu hình TigerVNC Server -> Options -> Security.\n"
-                       "2. Chọn kiểu bảo mật là 'None' (hoặc tham số SecurityTypes=None).\n"
-                       "3. Thử kết nối lại.";
-            SetState(Rfb::RFBSTATE_UNINITIALISED);
-            return false;
-        }
+        if (useAead) {
+            bool hasAead = false;
+            for (uint8_t st : secList) {
+                if (st == (uint8_t)Rfb::SECURITY_LANREMOTE_AEAD) {
+                    hasAead = true;
+                    break;
+                }
+            }
+            if (!hasAead) {
+                Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
+                Crypto::SecureZero(mediaTokCopy, sizeof(mediaTokCopy));
+                outError = "Máy Client không hỗ trợ kênh RFB mã hóa (SECURITY_LANREMOTE_AEAD)! Đã chặn kết nối để chống hạ cấp bảo mật.";
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
 
-        // Chọn kiểu bảo mật None (1)
-        uint8_t chosenSec = (uint8_t)Rfb::SECURITY_NONE;
-        if (!g_client.SendRaw((const char*)&chosenSec, 1)) {
-            outError = "Lỗi gửi loại bảo mật được chọn!";
-            SetState(Rfb::RFBSTATE_UNINITIALISED);
-            return false;
+            uint8_t chosenSec = (uint8_t)Rfb::SECURITY_LANREMOTE_AEAD;
+            if (!g_client.SendRaw((const char*)&chosenSec, 1)) {
+                Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
+                Crypto::SecureZero(mediaTokCopy, sizeof(mediaTokCopy));
+                outError = "Lỗi gửi lựa chọn SECURITY_LANREMOTE_AEAD!";
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+
+            uint8_t bindProof[Crypto::SHA256_DIGEST_SIZE] = {0};
+            Crypto::ComputeRfbBindProof(rfbKeyCopy, mediaTokCopy, bindProof);
+            bool sentProof = g_client.SendRaw((const char*)bindProof, sizeof(bindProof));
+            Crypto::SecureZero(bindProof, sizeof(bindProof));
+            Crypto::SecureZero(mediaTokCopy, sizeof(mediaTokCopy));
+            if (!sentProof) {
+                Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
+                outError = "Lỗi gửi bằng chứng liên kết phiên RFB!";
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+        } else {
+            bool hasNone = false;
+            for (uint8_t st : secList) {
+                if (st == (uint8_t)Rfb::SECURITY_NONE) {
+                    hasNone = true;
+                    break;
+                }
+            }
+
+            if (!hasNone) {
+                outError = "VNC Server (ví dụ TigerVNC) đang yêu cầu mật khẩu bảo mật (VncAuth / VeNCrypt)!\n\n"
+                           "Để kết nối thành công với Manager:\n"
+                           "1. Mở cấu hình TigerVNC Server -> Options -> Security.\n"
+                           "2. Chọn kiểu bảo mật là 'None' (hoặc tham số SecurityTypes=None).\n"
+                           "3. Thử kết nối lại.";
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+
+            uint8_t chosenSec = (uint8_t)Rfb::SECURITY_NONE;
+            if (!g_client.SendRaw((const char*)&chosenSec, 1)) {
+                outError = "Lỗi gửi loại bảo mật được chọn!";
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
         }
 
         // State: RFBSTATE_SECURITY (§7.1.3)
@@ -229,12 +282,14 @@ namespace {
         // 4. Nhận SecurityResult (4 bytes Big-Endian: 0 = OK)
         uint32_t secResult = 0;
         if (!g_client.ReceiveExact((char*)&secResult, 4)) {
+            Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
             outError = "Lỗi nhận kết quả xác thực SecurityResult từ Server!";
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
         secResult = ntohl(secResult);
         if (secResult != Rfb::SECURITY_RESULT_OK) {
+            Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
             uint32_t reasonLen = 0;
             std::string reason = "";
             if (g_client.ReceiveExact((char*)&reasonLen, 4)) {
@@ -248,6 +303,12 @@ namespace {
             outError = "Xác thực VNC thất bại (SecurityResult != 0)" + reason;
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
+        }
+
+        if (useAead) {
+            g_client.EnableEncryptedStream(rfbKeyCopy, ControlEnvelope::DIR_RFB_M2C, ControlEnvelope::DIR_RFB_C2M);
+            Crypto::SecureZero(rfbKeyCopy, sizeof(rfbKeyCopy));
+            LogVideoEvent("rfb_encryption_enabled", "SECURITY_LANREMOTE_AEAD ChaCha20-Poly1305 active");
         }
 
         // State: RFBSTATE_INITIALISATION (§7.3)
@@ -617,6 +678,26 @@ namespace RfbClient {
         req.height = htons((uint16_t)g_serverHeight);
 
         g_client.SendRaw((const char*)&req, sizeof(req));
+    }
+
+    void SetMediaEncryption(const uint8_t rfbKey[32], const uint8_t mediaToken[32]) {
+        std::lock_guard<std::mutex> lock(g_mediaKeyMutex);
+        if (rfbKey && mediaToken) {
+            std::memcpy(g_rfbKey, rfbKey, Crypto::KEY_SIZE);
+            std::memcpy(g_mediaToken, mediaToken, Crypto::KEY_SIZE);
+            g_hasMediaKey = true;
+        } else {
+            Crypto::SecureZero(g_rfbKey, sizeof(g_rfbKey));
+            Crypto::SecureZero(g_mediaToken, sizeof(g_mediaToken));
+            g_hasMediaKey = false;
+        }
+    }
+
+    void ClearMediaEncryption() {
+        std::lock_guard<std::mutex> lock(g_mediaKeyMutex);
+        Crypto::SecureZero(g_rfbKey, sizeof(g_rfbKey));
+        Crypto::SecureZero(g_mediaToken, sizeof(g_mediaToken));
+        g_hasMediaKey = false;
     }
 
     void SetCompatibilityMode(bool enableRawOnly) {

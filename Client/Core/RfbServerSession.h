@@ -19,6 +19,13 @@ namespace RfbServer {
     void SetAuthorizationValidator(AuthValidator validator);
 
     /**
+     * @brief Cho phép/chặn chế độ VNC tương thích không mã hóa (SECURITY_NONE).
+     *        Mặc định false (chỉ chấp nhận SECURITY_LANREMOTE_AEAD khi có khóa phiên 8080).
+     */
+    void SetAllowPlainVnc(bool allow);
+    bool IsAllowPlainVnc();
+
+    /**
      * @brief Ngắt kết nối client RFB hiện tại ngay lập tức.
      */
     void DisconnectClient();

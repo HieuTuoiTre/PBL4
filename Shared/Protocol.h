@@ -84,7 +84,8 @@ namespace Protocol
         MSG_FILE_CANCEL = 29,
         MSG_FILE_ERROR = 30,
         MSG_SPECIAL_ACTION = 31,
-        MSG_AUTH_CHALLENGE = 33
+        MSG_AUTH_CHALLENGE = 33,
+        MSG_MEDIA_BIND = 34
     };
 
     // --- 4. HẰNG SỐ VÀ ENUM ĐIỀU KHIỂN CHUỘT / PHÍM NỘI BỘ ---
@@ -111,7 +112,7 @@ namespace Protocol
     };
 
     // --- 6. XÁC THỰC PHIÊN BẢO MẬT (SESSION AUTHENTICATION) ---
-    constexpr uint32_t PROTOCOL_VERSION = 1;
+    constexpr uint32_t PROTOCOL_VERSION = 2;
 
     enum AuthStatus : uint8_t {
         AUTH_SUCCESS = 0,
@@ -135,6 +136,7 @@ namespace Protocol
         uint8_t status;
         char message[64];
         uint8_t serverChallenge[16]; // 16-byte random challenge / salt từ Client
+        uint8_t serverProof[32];     // 32-byte HMAC-SHA256(masterKey, "LR-SRV-AUTH-V2" || transcript) xác thực chiều Client -> Manager
     };
 
     // --- 7. PHÍM TẮT ĐẶC BIỆT ---
@@ -243,7 +245,7 @@ namespace Protocol
     static_assert(sizeof(PacketHeader) == 5, "PacketHeader must be exactly 5 bytes");
     static_assert(sizeof(AuthChallengePayload) == 16, "AuthChallengePayload must be 16 bytes");
     static_assert(sizeof(AuthRequestPayload) == 84, "AuthRequestPayload must be 84 bytes");
-    static_assert(sizeof(AuthResponsePayload) == 81, "AuthResponsePayload must be 81 bytes");
+    static_assert(sizeof(AuthResponsePayload) == 113, "AuthResponsePayload must be 113 bytes");
     static_assert(sizeof(SpecialActionPayload) == 1, "SpecialActionPayload must be 1 byte");
     static_assert(sizeof(FileBatchStartPayload) == 268, "FileBatchStartPayload must be 268 bytes");
     static_assert(sizeof(FileHeaderPayload) == 529, "FileHeaderPayload must be 529 bytes");
@@ -290,6 +292,7 @@ namespace Protocol
             case MSG_FILE_CANCEL:
             case MSG_FILE_ERROR:
             case MSG_SPECIAL_ACTION:
+            case MSG_MEDIA_BIND:
                 return true;
             default:
                 return false;
@@ -320,6 +323,9 @@ namespace Protocol
 
             case MSG_SPECIAL_ACTION:
                 return (size == sizeof(SpecialActionPayload));
+
+            case MSG_MEDIA_BIND:
+                return (size == 32);
 
             case MSG_SYS_INFO_RESPONSE:
                 return (size == sizeof(SysInfoPayload));

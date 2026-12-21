@@ -352,24 +352,26 @@ namespace {
         std::wstring trimmed = ws.substr(start, end - start + 1);
         std::string ipStr = Utils::WideToUtf8(trimmed);
 
+        bool isCompat = (g_hChkCompat && SendMessageW(g_hChkCompat, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        RfbClient::SetCompatibilityMode(isCompat);
+
         wchar_t pinBuf[64] = {0};
         GetWindowTextW(g_hEditPin, pinBuf, 63);
         std::wstring pinWs = pinBuf;
         size_t pstart = pinWs.find_first_not_of(L" \t\r\n");
         size_t pend = pinWs.find_last_not_of(L" \t\r\n");
-        if (pstart == std::wstring::npos) {
+        if (!isCompat && pstart == std::wstring::npos) {
             SetStatus(L"! Vui lòng nhập Mã PIN từ máy Client", 2);
             SetFocus(g_hEditPin);
             return;
         }
-        std::string pinStr = Utils::WideToUtf8(pinWs.substr(pstart, pend - pstart + 1));
+        std::string pinStr = (pstart == std::wstring::npos)
+            ? ""
+            : Utils::WideToUtf8(pinWs.substr(pstart, pend - pstart + 1));
         SetManagerSessionToken(pinStr);
 
         g_targetIP = ipStr;
         g_isConnecting = true;
-
-        bool isCompat = (g_hChkCompat && SendMessageW(g_hChkCompat, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        RfbClient::SetCompatibilityMode(isCompat);
 
         EnableWindow(g_hBtnConnect, FALSE);
         EnableWindow(g_hBtnLocalhost, FALSE);
@@ -656,10 +658,10 @@ namespace {
                 g_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditIp, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc);
 
                 g_hEditPin = CreateWindowExW(0, L"EDIT", L"",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                     SC(290.0f), SC(414.0f), SC(90.0f), SC(20.0f), hwnd, (HMENU)IDC_EDIT_PIN, GetModuleHandle(NULL), NULL);
                 SendMessageW(g_hEditPin, WM_SETFONT, (WPARAM)g_hFontEdit, TRUE);
-                SendMessageW(g_hEditPin, EM_SETLIMITTEXT, 8, 0);
+                SendMessageW(g_hEditPin, EM_SETLIMITTEXT, 16, 0);
                 SendMessageW(g_hEditPin, EM_SETCUEBANNER, TRUE, (LPARAM)L"Mã PIN");
                 g_oldPinEditProc = (WNDPROC)SetWindowLongPtrW(g_hEditPin, GWLP_WNDPROC, (LONG_PTR)PinEditSubclassProc);
 

@@ -18,6 +18,8 @@
 #include "../../Shared/CRC32.h"
 #include "../../Shared/PathSanitizer.h"
 #include <filesystem>
+#include <fstream>
+#include <ctime>
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -59,8 +61,43 @@ namespace {
     uint64_t g_authorizedPeerExpiryTick = 0;
     std::mutex g_authPeerMutex;
 
+    SessionManager::MediaBinding g_activeMediaBinding;
+    bool g_rfbSlotConsumed = false;
+    std::mutex g_mediaBindingMutex;
+
+    std::atomic<bool> g_requireUserConsent(false);
+    std::atomic<bool> g_allowAudio(true);
+    std::atomic<bool> g_allowClipboard(true);
+    std::atomic<bool> g_allowPlainVncCompat(false);
+    std::mutex g_auditMutex;
+
     std::string g_currentSessionId = "";
     std::mutex g_sessionIdMutex;
+
+    std::string GetAuditLogPath() {
+        wchar_t exePath[MAX_PATH] = {0};
+        DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::filesystem::path p(exePath);
+            return (p.parent_path() / L"Client_audit.log").u8string();
+        }
+        return "Client_audit.log";
+    }
+
+    bool IpMatchesLocal(const std::string& a, const std::string& b) {
+        if (a == b) return true;
+        return (a == "127.0.0.1" || a == "localhost") &&
+               (b == "127.0.0.1" || b == "localhost");
+    }
+
+    void ClearMediaBindingLocked() {
+        Crypto::SecureZero(g_activeMediaBinding.rfbKey, sizeof(g_activeMediaBinding.rfbKey));
+        Crypto::SecureZero(g_activeMediaBinding.audioKey, sizeof(g_activeMediaBinding.audioKey));
+        Crypto::SecureZero(g_activeMediaBinding.mediaToken, sizeof(g_activeMediaBinding.mediaToken));
+        g_activeMediaBinding.peerIp.clear();
+        g_activeMediaBinding.hasKeys = false;
+        g_rfbSlotConsumed = false;
+    }
 
     // Rate-limit chống brute-force mã PIN theo IP (tối đa 5 lần sai -> khóa 30 giây)
     struct AuthRateEntry {
@@ -191,7 +228,7 @@ namespace {
             return false;
         }
 
-        // 5. Tính HMAC-SHA256(PIN, clientChallenge || serverChallenge) và đối chiếu trong constant time (C-2)
+        // 5. Dẫn xuất khóa V2 bằng PBKDF2-HMAC-SHA256(PIN, clientChallenge || serverChallenge) và xác thực clientProof
         std::string expectedToken = SessionManager::GetExpectedToken();
         if (expectedToken.empty()) {
             Protocol::AuthResponsePayload resp = {0};
@@ -200,29 +237,26 @@ namespace {
             server.SendPacket(Protocol::MSG_AUTH_RESPONSE, (const char*)&resp, sizeof(resp));
             return false;
         }
-        uint8_t salt[32];
-        std::memcpy(salt, req.clientChallenge, 16);
-        std::memcpy(salt + 16, challenge.serverChallenge, 16);
 
-        uint8_t expectedProof[Crypto::SHA256_DIGEST_SIZE];
-        Crypto::HmacSha256(
-            reinterpret_cast<const uint8_t*>(expectedToken.data()),
-            expectedToken.size(),
-            salt,
-            sizeof(salt),
-            expectedProof
+        Crypto::SessionKeyMaterial material;
+        Crypto::DeriveSessionMaterial(
+            expectedToken,
+            req.clientVersion,
+            req.clientChallenge,
+            challenge.serverChallenge,
+            material
         );
 
         bool proofOk = Crypto::ConstantTimeCompare(
             reinterpret_cast<const uint8_t*>(req.sessionToken),
-            expectedProof,
+            material.clientProof,
             Crypto::SHA256_DIGEST_SIZE
         );
-        Crypto::SecureZero(expectedProof, sizeof(expectedProof));
 
         if (!proofOk) {
-            Crypto::SecureZero(salt, sizeof(salt));
+            material.Clear();
             RecordAuthFailure(clientIP);
+            SessionManager::LogAuditEvent("AUTH_FAILED", "ip=" + clientIP + " reason=invalid_proof");
             Protocol::AuthResponsePayload resp = {0};
             resp.status = Protocol::AUTH_INVALID_TOKEN;
             strncpy_s(resp.message, "Invalid session token", sizeof(resp.message) - 1);
@@ -231,14 +265,32 @@ namespace {
         }
         ResetAuthRateLimit(clientIP);
 
-        // 6. Xác thực thành công: Phản hồi SUCCESS kèm lại đúng serverChallenge để hai bên đồng bộ salt
+        // 5.1. Nếu người dùng bật chế độ yêu cầu xác nhận trước khi kết nối
+        if (SessionManager::IsRequireUserConsent()) {
+            std::wstring ipW(clientIP.begin(), clientIP.end());
+            std::wstring prompt = L"Máy quản trị (" + ipW + L") muốn kết nối và điều khiển máy tính này.\n\nBạn có cho phép không?";
+            int choice = MessageBoxW(NULL, prompt.c_str(), L"LanRemote - Xác nhận phiên điều khiển",
+                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+            if (choice != IDYES) {
+                material.Clear();
+                SessionManager::LogAuditEvent("AUTH_DECLINED", "ip=" + clientIP + " reason=user_declined");
+                Protocol::AuthResponsePayload resp = {0};
+                resp.status = Protocol::AUTH_REJECTED;
+                strncpy_s(resp.message, "Connection declined by user", sizeof(resp.message) - 1);
+                server.SendPacket(Protocol::MSG_AUTH_RESPONSE, (const char*)&resp, sizeof(resp));
+                return false;
+            }
+        }
+
+        // 6. Xác thực 2 chiều: Phản hồi SUCCESS kèm serverChallenge và serverProof để Manager xác thực Client
         Protocol::AuthResponsePayload resp = {0};
         resp.status = Protocol::AUTH_SUCCESS;
         strncpy_s(resp.message, "Authenticated successfully", sizeof(resp.message) - 1);
         std::memcpy(resp.serverChallenge, challenge.serverChallenge, sizeof(resp.serverChallenge));
+        std::memcpy(resp.serverProof, material.serverProof, sizeof(resp.serverProof));
 
         if (!server.SendPacket(Protocol::MSG_AUTH_RESPONSE, (const char*)&resp, sizeof(resp))) {
-            Crypto::SecureZero(salt, sizeof(salt));
+            material.Clear();
             return false;
         }
 
@@ -252,15 +304,27 @@ namespace {
             g_currentSessionId = sessIdBuf;
         }
 
-        // Cấp quyền cho IP này trên cổng RFB 5900 (hạn chờ 30 giây để hoàn tất kết nối RFB)
+        // Lưu khóa riêng cho kênh RFB 5900 và Audio 8082 + cấp quyền một lần (hạn chờ 30s)
+        {
+            std::lock_guard<std::mutex> lock(g_mediaBindingMutex);
+            ClearMediaBindingLocked();
+            g_activeMediaBinding.peerIp = clientIP;
+            std::memcpy(g_activeMediaBinding.rfbKey, material.rfbKey, Crypto::KEY_SIZE);
+            std::memcpy(g_activeMediaBinding.audioKey, material.audioKey, Crypto::KEY_SIZE);
+            std::memcpy(g_activeMediaBinding.mediaToken, material.mediaToken, Crypto::KEY_SIZE);
+            g_activeMediaBinding.hasKeys = true;
+            g_rfbSlotConsumed = false;
+        }
         SessionManager::AuthorizePeer(clientIP, 30000);
 
-        // 7. Sinh khóa phiên đối xứng ChaCha20 từ PIN + 32-byte salt (PBKDF2-HMAC-SHA256)
-        uint8_t sessionKey[Crypto::KEY_SIZE];
-        Crypto::DeriveKey(expectedToken, salt, sizeof(salt), sessionKey);
-        server.SetSessionKey(sessionKey);
-        Crypto::SecureZero(sessionKey, sizeof(sessionKey));
-        Crypto::SecureZero(salt, sizeof(salt));
+        // 7. Kích hoạt khóa đối xứng ChaCha20-Poly1305 tách biệt cho Control (8080) và Audio (8082)
+        server.SetSessionKey(material.controlKey, ControlEnvelope::DIR_CTRL_C2M, ControlEnvelope::DIR_CTRL_M2C);
+        g_audioServer.SetSessionKey(material.audioKey, ControlEnvelope::DIR_AUDIO_C2M, ControlEnvelope::DIR_AUDIO_M2C);
+        material.Clear();
+
+        SessionManager::LogAuditEvent("SESSION_START",
+            std::string("id=") + sessIdBuf + " ip=" + clientIP +
+            " privilege=" + (SysMonitor::IsRunningAsAdmin() ? "Admin" : "StandardUser"));
 
         // 8. Thiết lập timeout nhận Control (8s) để phát hiện mất mạng ngầm khi không còn Heartbeat PING từ Manager
         DWORD idleTimeoutMs = 8000;
@@ -276,6 +340,7 @@ namespace {
             case Protocol::MSG_FILE_DOWNLOAD_REQ: {
                 if (payload && size > 0) {
                     std::string reqPath(payload, size);
+                    SessionManager::LogAuditEvent("FILE_DOWNLOAD_REQ", "path=" + reqPath);
                     g_fileTransferCancel = true;
                     if (g_downloadThread.joinable()) {
                         g_downloadThread.join();
@@ -468,7 +533,13 @@ namespace {
                 if (payload && size >= sizeof(uint32_t)) {
                     uint32_t pidToKill = 0;
                     memcpy(&pidToKill, payload, sizeof(uint32_t));
-                    SysMonitor::KillProcess(pidToKill);
+                    std::string reason;
+                    if (SysMonitor::IsProtectedProcess(pidToKill, &reason)) {
+                        SessionManager::LogAuditEvent("KILL_PROCESS_BLOCKED", "pid=" + std::to_string(pidToKill) + " reason=" + reason);
+                    } else {
+                        bool killed = SysMonitor::KillProcess(pidToKill);
+                        SessionManager::LogAuditEvent("KILL_PROCESS", "pid=" + std::to_string(pidToKill) + " ok=" + (killed ? "1" : "0"));
+                    }
                 }
                 break;
             }
@@ -485,6 +556,7 @@ namespace {
             }
 
             case Protocol::MSG_CLIPBOARD_TEXT: {
+                if (!SessionManager::IsAllowClipboard()) break;
                 if (payload && size > 0 && size <= ClipboardManager::MAX_CLIPBOARD_TEXT_BYTES) {
                     std::string text(payload, size);
                     ClipboardManager::WriteText(TrayIcon::GetHwnd(), text);
@@ -703,16 +775,11 @@ namespace {
             }
 
             if (header.type == Protocol::MSG_ENCRYPTED_CONTROL) {
-                uint8_t key[Crypto::KEY_SIZE];
-                if (!g_controlServer.CopySessionKey(key)) {
-                    g_isConnected = false;
-                    break;
-                }
-
                 Protocol::PacketHeader innerHdr;
-                bool unwrapOk = ControlEnvelope::UnwrapPacket(key, (const uint8_t*)rawBuf.data(), header.size, innerHdr, plainPayload);
-                Crypto::SecureZero(key, sizeof(key));
+                bool unwrapOk = g_controlServer.UnwrapReceivedEncrypted(
+                    (const uint8_t*)rawBuf.data(), header.size, innerHdr, plainPayload);
                 if (!unwrapOk) {
+                    SessionManager::LogAuditEvent("CTRL_DECRYPT_OR_REPLAY_REJECTED", "closing session");
                     g_isConnected = false;
                     break;
                 }
@@ -771,10 +838,42 @@ namespace SessionManager {
                 continue;
             }
 
-            // Bước 2: Chấp nhận kết nối Audio (8082) tùy chọn trong 1 giây và xác minh IP đã ủy quyền (I-5)
-            if (g_audioServer.AcceptConnection(1000)) {
+            // Bước 2: Chấp nhận kết nối Audio (8082) tùy chọn trong 1.5 giây, xác minh IP và thẻ bind mã hóa
+            if (g_audioServer.AcceptConnection(1500)) {
                 std::string audioIP = g_audioServer.GetClientIP();
-                if (!SessionManager::IsPeerAuthorized(audioIP)) {
+                bool audioBindOk = false;
+                if (SessionManager::IsPeerAuthorized(audioIP)) {
+                    SessionManager::MediaBinding mb;
+                    if (SessionManager::GetActiveMediaBinding(audioIP, mb)) {
+                        g_audioServer.SetSessionKey(mb.audioKey, ControlEnvelope::DIR_AUDIO_C2M, ControlEnvelope::DIR_AUDIO_M2C);
+                        SOCKET audioSock = g_audioServer.GetClientSocket();
+                        DWORD bindTimeout = 2000;
+                        setsockopt(audioSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&bindTimeout, sizeof(bindTimeout));
+
+                        Protocol::PacketHeader bindHdr = { (Protocol::MessageType)0, 0 };
+                        if (g_audioServer.ReceiveExact(reinterpret_cast<char*>(&bindHdr), sizeof(bindHdr)) &&
+                            bindHdr.type == Protocol::MSG_ENCRYPTED_CONTROL &&
+                            Protocol::ValidatePacketSize(bindHdr.type, bindHdr.size)) {
+                            std::vector<uint8_t> cipher(bindHdr.size);
+                            if (g_audioServer.ReceiveExact(reinterpret_cast<char*>(cipher.data()), static_cast<int>(bindHdr.size))) {
+                                Protocol::PacketHeader innerHdr;
+                                std::vector<uint8_t> plainBind;
+                                if (g_audioServer.UnwrapReceivedEncrypted(cipher.data(), cipher.size(), innerHdr, plainBind) &&
+                                    innerHdr.type == Protocol::MSG_MEDIA_BIND && innerHdr.size == Crypto::KEY_SIZE &&
+                                    Crypto::ConstantTimeCompare(plainBind.data(), mb.mediaToken, Crypto::KEY_SIZE)) {
+                                    audioBindOk = true;
+                                }
+                            }
+                        }
+                        DWORD zeroTimeout = 0;
+                        setsockopt(audioSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&zeroTimeout, sizeof(zeroTimeout));
+                        Crypto::SecureZero(mb.rfbKey, sizeof(mb.rfbKey));
+                        Crypto::SecureZero(mb.audioKey, sizeof(mb.audioKey));
+                        Crypto::SecureZero(mb.mediaToken, sizeof(mb.mediaToken));
+                    }
+                }
+                if (!audioBindOk) {
+                    SessionManager::LogAuditEvent("AUDIO_BIND_REJECTED", "ip=" + audioIP);
                     g_audioServer.CloseClient();
                 }
             }
@@ -795,9 +894,10 @@ namespace SessionManager {
             // 3. Khởi tạo cửa sổ chat cho máy khách
             ClientChatWindow::Initialize(&g_controlServer);
 
-            // Bắt đầu thu âm và gửi trực tiếp qua cổng Audio (8082)
+            // Bắt đầu thu âm và gửi mã hóa ChaCha20-Poly1305 qua cổng Audio (8082) nếu Client cho phép
             AudioCapture::Start([](const char* buffer, int size) {
-                if (g_isConnected && g_audioServer.GetClientSocket() != INVALID_SOCKET) {
+                if (g_isConnected && SessionManager::IsAllowAudio() &&
+                    g_audioServer.GetClientSocket() != INVALID_SOCKET) {
                     g_audioServer.SendPacket(Protocol::MSG_AUDIO_CHUNK, buffer, size);
                 }
             });
@@ -816,6 +916,7 @@ namespace SessionManager {
             }
 
             // Mất kết nối hoặc app dừng: Dọn dẹp phiên hiện tại
+            SessionManager::LogAuditEvent("SESSION_END", "id=" + SessionManager::GetCurrentSessionId());
             g_isConnected = false;
             g_fileTransferCancel = true;
             SessionManager::RevokeAuthorizedPeer();
@@ -878,16 +979,44 @@ namespace SessionManager {
         return g_expectedSessionToken;
     }
 
-    std::string GenerateNewPin() {
+    void DisconnectCurrentSession(const std::string& reason) {
+        SessionManager::LogAuditEvent("SESSION_USER_DISCONNECT", reason);
+        g_isConnected = false;
+        g_fileTransferCancel = true;
+        SessionManager::RevokeAuthorizedPeer();
+        RfbServer::DisconnectClient();
+        g_controlServer.CloseClient();
+        g_audioServer.CloseClient();
+    }
+
+    std::string GenerateNewPin(int length, bool alphanumeric) {
         {
             std::lock_guard<std::mutex> lock(g_rateLimitMutex);
             g_authRateLimits.clear();
         }
-        // Sinh mã PIN ngẫu nhiên gồm 6 chữ số (100000 - 999999) sử dụng CSPRNG
-        uint32_t val = 0;
-        Crypto::GenerateRandomBytes(reinterpret_cast<uint8_t*>(&val), sizeof(val));
-        uint32_t pinNum = 100000 + (val % 900000);
-        std::string newPin = std::to_string(pinNum);
+        if (length < 6) length = 6;
+        if (length > 16) length = 16;
+
+        std::string newPin;
+        newPin.reserve(static_cast<size_t>(length));
+        if (alphanumeric) {
+            static const char kAlphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"; // 32 ký tự dễ đọc
+            constexpr size_t kAlphaLen = 32;
+            std::vector<uint8_t> rnd(static_cast<size_t>(length));
+            Crypto::GenerateRandomBytes(rnd.data(), rnd.size());
+            for (int i = 0; i < length; ++i) {
+                newPin.push_back(kAlphabet[rnd[static_cast<size_t>(i)] % kAlphaLen]);
+            }
+            Crypto::SecureZero(rnd.data(), rnd.size());
+        } else {
+            static const char kDigits[] = "0123456789";
+            std::vector<uint8_t> rnd(static_cast<size_t>(length));
+            Crypto::GenerateRandomBytes(rnd.data(), rnd.size());
+            for (int i = 0; i < length; ++i) {
+                newPin.push_back(kDigits[rnd[static_cast<size_t>(i)] % 10]);
+            }
+            Crypto::SecureZero(rnd.data(), rnd.size());
+        }
         SetExpectedToken(newPin);
         return newPin;
     }
@@ -895,13 +1024,7 @@ namespace SessionManager {
     bool IsPeerAuthorized(const std::string& ip) {
         std::lock_guard<std::mutex> lock(g_authPeerMutex);
         if (g_authorizedPeerIP.empty()) return false;
-
-        bool ipMatch = (ip == g_authorizedPeerIP);
-        if (!ipMatch && (ip == "127.0.0.1" || ip == "localhost") &&
-            (g_authorizedPeerIP == "127.0.0.1" || g_authorizedPeerIP == "localhost")) {
-            ipMatch = true;
-        }
-        if (!ipMatch) return false;
+        if (!IpMatchesLocal(ip, g_authorizedPeerIP)) return false;
 
         if (g_isConnected.load(std::memory_order_acquire)) return true;
         return (GetTickCount64() < g_authorizedPeerExpiryTick);
@@ -914,13 +1037,62 @@ namespace SessionManager {
     }
 
     void RevokeAuthorizedPeer() {
-        std::lock_guard<std::mutex> lock(g_authPeerMutex);
-        g_authorizedPeerIP.clear();
-        g_authorizedPeerExpiryTick = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_authPeerMutex);
+            g_authorizedPeerIP.clear();
+            g_authorizedPeerExpiryTick = 0;
+        }
+        {
+            std::lock_guard<std::mutex> mLock(g_mediaBindingMutex);
+            ClearMediaBindingLocked();
+        }
         {
             std::lock_guard<std::mutex> sLock(g_sessionIdMutex);
             g_currentSessionId.clear();
         }
+    }
+
+    bool GetActiveMediaBinding(const std::string& peerIp, MediaBinding& outBinding) {
+        std::lock_guard<std::mutex> lock(g_mediaBindingMutex);
+        if (!g_activeMediaBinding.hasKeys) return false;
+        if (!IpMatchesLocal(peerIp, g_activeMediaBinding.peerIp)) return false;
+        outBinding = g_activeMediaBinding;
+        return true;
+    }
+
+    bool TryConsumeRfbSlot(const std::string& peerIp) {
+        std::lock_guard<std::mutex> lock(g_mediaBindingMutex);
+        if (!g_activeMediaBinding.hasKeys) return false;
+        if (!IpMatchesLocal(peerIp, g_activeMediaBinding.peerIp)) return false;
+        if (g_rfbSlotConsumed) return false; // Chặn kết nối RFB thứ 2 cùng IP / sau NAT
+        g_rfbSlotConsumed = true;
+        return true;
+    }
+
+    void ReleaseRfbSlot() {
+        std::lock_guard<std::mutex> lock(g_mediaBindingMutex);
+        g_rfbSlotConsumed = false;
+    }
+
+    void SetRequireUserConsent(bool enable) { g_requireUserConsent.store(enable, std::memory_order_release); }
+    bool IsRequireUserConsent() { return g_requireUserConsent.load(std::memory_order_acquire); }
+    void SetAllowAudio(bool enable) { g_allowAudio.store(enable, std::memory_order_release); }
+    bool IsAllowAudio() { return g_allowAudio.load(std::memory_order_acquire); }
+    void SetAllowClipboard(bool enable) { g_allowClipboard.store(enable, std::memory_order_release); }
+    bool IsAllowClipboard() { return g_allowClipboard.load(std::memory_order_acquire); }
+    void SetAllowPlainVncCompat(bool enable) { g_allowPlainVncCompat.store(enable, std::memory_order_release); }
+    bool IsAllowPlainVncCompat() { return g_allowPlainVncCompat.load(std::memory_order_acquire); }
+
+    void LogAuditEvent(const std::string& eventType, const std::string& detail) {
+        std::lock_guard<std::mutex> lock(g_auditMutex);
+        std::ofstream ofs(GetAuditLogPath(), std::ios::app | std::ios::out);
+        if (!ofs.is_open()) return;
+        std::time_t now = std::time(nullptr);
+        std::tm tmBuf = {};
+        localtime_s(&tmBuf, &now);
+        char ts[32] = {0};
+        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmBuf);
+        ofs << "[" << ts << "] " << eventType << " " << detail << "\n";
     }
 
     std::string GetCurrentSessionId() {
@@ -934,6 +1106,7 @@ namespace SessionManager {
 
     bool SendClipboardText(const std::string& text) {
         if (!g_isConnected.load(std::memory_order_acquire)) return false;
+        if (!IsAllowClipboard()) return false;
         if (text.empty() || text.size() > ClipboardManager::MAX_CLIPBOARD_TEXT_BYTES) return false;
         return g_controlServer.SendPacket(Protocol::MSG_CLIPBOARD_TEXT, text.data(), (int)text.size());
     }

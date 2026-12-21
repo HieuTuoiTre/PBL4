@@ -7,9 +7,9 @@ namespace ScreenCapture {
     // 1. Khởi tạo các Device Context (HDC) hoặc DirectX 11 DXGI
     bool Initialize();
 
-    // 2. Chụp toàn bộ hoặc vùng thay đổi của màn hình, nén thành JPEG và lưu vào outBuffer
-    // Hỗ trợ Progressive Refinement (làm nét tức thì khi dừng) và Dynamic Quality
-    bool CaptureFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight);
+    // 2. Chụp toàn bộ hoặc vùng thay đổi của màn hình; khi encodeJpeg = true sẽ nén thành JPEG vào outBuffer,
+    // khi encodeJpeg = false (chế độ Raw Encoding) chỉ cập nhật bộ đệm pixel và bỏ qua bước nén JPEG.
+    bool CaptureFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight, bool encodeJpeg = true);
 
     // 3. Giải phóng tài nguyên đồ họa trước khi tắt phần mềm
     void Cleanup();

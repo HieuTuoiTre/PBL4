@@ -26,6 +26,7 @@ namespace {
 
     RfbServer::AuthValidator g_authValidator = nullptr;
     std::mutex g_authValidatorMutex;
+    std::atomic<bool> g_allowPlainVnc(false);
 
     // TigerVNC SConnection State Machine (§7 RFC 6143)
     std::atomic<Rfb::RfbState> g_state(Rfb::RFBSTATE_UNINITIALISED);
@@ -94,7 +95,7 @@ namespace {
     int16_t g_prevMouseX = -1;
     int16_t g_prevMouseY = -1;
 
-    bool PerformHandshake() {
+    bool PerformHandshake(const std::string& clientIP) {
         // Đặt timeout 5 giây cho toàn bộ pha bắt tay RFB (I-4)
         SOCKET clientSock = g_server.GetClientSocket();
         if (clientSock == INVALID_SOCKET) {
@@ -126,9 +127,34 @@ namespace {
         // State: RFBSTATE_SECURITY_TYPES (§7.1.2)
         SetState(Rfb::RFBSTATE_SECURITY_TYPES);
 
-        // 3. Gửi danh sách Security Types (1 loại: None)
-        uint8_t secTypes[2] = { 1, (uint8_t)Rfb::SECURITY_NONE };
-        if (!g_server.SendRaw((const char*)secTypes, sizeof(secTypes))) {
+        // 3. Xác định các Security Types được phép (ưu tiên SECURITY_LANREMOTE_AEAD mã hóa toàn bộ luồng RFB)
+        SessionManager::MediaBinding binding;
+        bool hasBinding = SessionManager::GetActiveMediaBinding(clientIP, binding);
+        bool allowPlain = g_allowPlainVnc.load(std::memory_order_acquire) ||
+                          SessionManager::IsAllowPlainVncCompat();
+
+        std::vector<uint8_t> secList;
+        if (hasBinding) {
+            secList.push_back((uint8_t)Rfb::SECURITY_LANREMOTE_AEAD);
+        }
+        if (allowPlain || !hasBinding) {
+            secList.push_back((uint8_t)Rfb::SECURITY_NONE);
+        }
+        if (secList.empty()) {
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+            SetState(Rfb::RFBSTATE_UNINITIALISED);
+            return false;
+        }
+
+        std::vector<uint8_t> secMsg(1 + secList.size());
+        secMsg[0] = (uint8_t)secList.size();
+        std::memcpy(secMsg.data() + 1, secList.data(), secList.size());
+        if (!g_server.SendRaw((const char*)secMsg.data(), (int)secMsg.size())) {
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
@@ -136,11 +162,25 @@ namespace {
         // 4. Đọc loại bảo mật Client chọn (1 byte)
         uint8_t chosenSec = 0;
         if (!g_server.ReceiveExact((char*)&chosenSec, 1)) {
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
-        if (chosenSec != Rfb::SECURITY_NONE) {
-            std::cerr << "[RFB Server] Client chọn loại bảo mật không được hỗ trợ: " << (int)chosenSec << "\n";
+
+        bool allowedChosen = false;
+        for (uint8_t t : secList) {
+            if (t == chosenSec) {
+                allowedChosen = true;
+                break;
+            }
+        }
+        if (!allowedChosen) {
+            std::cerr << "[RFB Server] Client chọn loại bảo mật không được phép: " << (int)chosenSec << "\n";
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
             SetState(Rfb::RFBSTATE_UNINITIALISED);
             return false;
         }
@@ -148,11 +188,59 @@ namespace {
         // State: RFBSTATE_SECURITY (§7.1.3)
         SetState(Rfb::RFBSTATE_SECURITY);
 
-        // 5. Gửi SecurityResult (4 bytes Big-Endian: 0 = OK)
-        uint32_t secResult = htonl(Rfb::SECURITY_RESULT_OK);
-        if (!g_server.SendRaw((const char*)&secResult, sizeof(secResult))) {
-            SetState(Rfb::RFBSTATE_UNINITIALISED);
-            return false;
+        if (chosenSec == (uint8_t)Rfb::SECURITY_LANREMOTE_AEAD) {
+            uint8_t clientBindProof[Crypto::SHA256_DIGEST_SIZE] = {0};
+            if (!g_server.ReceiveExact((char*)clientBindProof, sizeof(clientBindProof))) {
+                Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+                Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+                Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+
+            uint8_t expectedBindProof[Crypto::SHA256_DIGEST_SIZE] = {0};
+            Crypto::ComputeRfbBindProof(binding.rfbKey, binding.mediaToken, expectedBindProof);
+            bool bindOk = Crypto::ConstantTimeCompare(clientBindProof, expectedBindProof, Crypto::SHA256_DIGEST_SIZE);
+            Crypto::SecureZero(expectedBindProof, sizeof(expectedBindProof));
+
+            if (!bindOk || !SessionManager::TryConsumeRfbSlot(clientIP)) {
+                uint32_t failResult = htonl(Rfb::SECURITY_RESULT_FAILED);
+                g_server.SendRaw((const char*)&failResult, sizeof(failResult));
+                SessionManager::LogAuditEvent("RFB_BIND_REJECTED", "ip=" + clientIP + (bindOk ? " reason=duplicate_slot" : " reason=bad_proof"));
+                Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+                Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+                Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+
+            uint32_t secResult = htonl(Rfb::SECURITY_RESULT_OK);
+            if (!g_server.SendRaw((const char*)&secResult, sizeof(secResult))) {
+                SessionManager::ReleaseRfbSlot();
+                Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+                Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+                Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
+
+            // Kích hoạt mã hóa ChaCha20-Poly1305 cho TOÀN BỘ lưu lượng RFB tiếp theo (ClientInit, ServerInit, FramebufferUpdate, Input)
+            g_server.EnableEncryptedStream(binding.rfbKey, ControlEnvelope::DIR_RFB_C2M, ControlEnvelope::DIR_RFB_M2C);
+            Diagnostics::LogEvent("rfb_encryption_enabled", "SECURITY_LANREMOTE_AEAD ChaCha20-Poly1305 active");
+            SessionManager::LogAuditEvent("RFB_AEAD_ACTIVE", "ip=" + clientIP);
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+        } else {
+            // Chế độ tương thích VNC (SECURITY_NONE)
+            Crypto::SecureZero(binding.rfbKey, sizeof(binding.rfbKey));
+            Crypto::SecureZero(binding.audioKey, sizeof(binding.audioKey));
+            Crypto::SecureZero(binding.mediaToken, sizeof(binding.mediaToken));
+            uint32_t secResult = htonl(Rfb::SECURITY_RESULT_OK);
+            if (!g_server.SendRaw((const char*)&secResult, sizeof(secResult))) {
+                SetState(Rfb::RFBSTATE_UNINITIALISED);
+                return false;
+            }
         }
 
         // State: RFBSTATE_INITIALISATION (§7.3)
@@ -457,17 +545,17 @@ namespace {
                            g_updateRequests.HasPendingRequest();
             bool producedFrame = false;
             if (canSend) {
+                const bool useTight = g_useTightJpeg.load(std::memory_order_acquire);
                 const auto captureStart = std::chrono::steady_clock::now();
-                if (ScreenCapture::CaptureFrame(frameBuffer, x, y, w, h)) {
+                if (ScreenCapture::CaptureFrame(frameBuffer, x, y, w, h, useTight)) {
                     producedFrame = true;
                     ++loggedProducedFrames;
                     if (loggedProducedFrames <= 3) {
-                        Diagnostics::LogEvent("capture_frame", "frame captured and encoded");
+                        Diagnostics::LogEvent("capture_frame", useTight ? "frame captured and encoded" : "frame captured (raw)");
                     }
                     noFrameCount = 0;
                     const double captureEncodeMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - captureStart).count();
-                    bool useTight = g_useTightJpeg.load(std::memory_order_acquire);
                     rectPayload.clear();
 
                     if (useTight) {
@@ -575,6 +663,10 @@ namespace {
                     isAuth = g_authValidator(clientIP);
                 } else {
                     isAuth = SessionManager::IsPeerAuthorized(clientIP);
+                    if (!isAuth && SessionManager::IsAllowPlainVncCompat()) {
+                        isAuth = true;
+                        SessionManager::LogAuditEvent("RFB_PLAIN_VNC_COMPAT_CONNECT", "ip=" + clientIP);
+                    }
                 }
             }
 
@@ -588,7 +680,8 @@ namespace {
             }
 
             std::cout << "[RFB Server] " << sessTag << "Có kết nối mới từ peer hợp lệ (" << clientIP << ")! Tiến hành bắt tay RFB 3.8...\n";
-            if (!PerformHandshake()) {
+            if (!PerformHandshake(clientIP)) {
+                SessionManager::ReleaseRfbSlot();
                 g_server.CloseClient();
                 continue;
             }
@@ -612,6 +705,7 @@ namespace {
 
             g_isClientConnected.store(false, std::memory_order_release);
             SetState(Rfb::RFBSTATE_UNINITIALISED);
+            SessionManager::ReleaseRfbSlot();
             g_server.CloseClient();
             std::cout << "[RFB Server] Client đã ngắt kết nối. Sẵn sàng cho phiên tiếp theo.\n";
         }
@@ -623,6 +717,14 @@ namespace RfbServer {
     void SetAuthorizationValidator(AuthValidator validator) {
         std::lock_guard<std::mutex> lock(g_authValidatorMutex);
         g_authValidator = validator;
+    }
+
+    void SetAllowPlainVnc(bool allow) {
+        g_allowPlainVnc.store(allow, std::memory_order_release);
+    }
+
+    bool IsAllowPlainVnc() {
+        return g_allowPlainVnc.load(std::memory_order_acquire);
     }
 
     void DisconnectClient() {

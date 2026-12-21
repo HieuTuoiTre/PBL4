@@ -240,6 +240,7 @@ namespace {
             std::wstring confirmMsg = L"Ứng dụng '" + row.appDisplayName + L"' đang chạy với " +
                                       std::to_wstring(row.allPids.size()) + L" tiến trình (" +
                                       row.ramDisplay + L" RAM).\n\n" +
+                                      L"Lưu ý: Các tiến trình hệ thống quan trọng của Windows và Client.exe sẽ tự động được bảo vệ.\n\n" +
                                       L"Bạn có chắc chắn muốn kết thúc (Kill) TOÀN BỘ " +
                                       std::to_wstring(row.allPids.size()) + L" tiến trình của ứng dụng này không?";
             if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Xác nhận kết thúc toàn bộ ứng dụng", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
@@ -250,8 +251,19 @@ namespace {
                 g_client->SendPacket(Protocol::MSG_SYS_INFO_REQUEST, nullptr, 0);
             }
         } else {
-            // Hàng con hoặc ứng dụng đơn lẻ: Kill 1 PID
-            std::wstring confirmMsg = L"Bạn có chắc chắn muốn kết thúc (Kill) tiến trình '" + row.appDisplayName + L"' (PID: " + std::to_wstring(row.pid) + L") không?";
+            // Hàng con hoặc ứng dụng đơn lẻ: Cảnh báo rõ nếu là tiến trình hệ thống quen thuộc
+            std::wstring lowerName = row.appDisplayName;
+            std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(), ::towlower);
+            bool isCritical = (lowerName == L"svchost.exe" || lowerName == L"explorer.exe" ||
+                               lowerName == L"dwm.exe" || lowerName == L"csrss.exe" ||
+                               lowerName == L"lsass.exe" || lowerName == L"winlogon.exe" ||
+                               lowerName == L"services.exe" || lowerName == L"smss.exe" ||
+                               lowerName == L"wininit.exe" || lowerName == L"client.exe" ||
+                               row.pid <= 4);
+            std::wstring confirmMsg = isCritical
+                ? (L"CẢNH BÁO: '" + row.appDisplayName + L"' (PID: " + std::to_wstring(row.pid) +
+                   L") là tiến trình hệ thống/ứng dụng được bảo vệ. Phía Client sẽ từ chối yêu cầu kết thúc để tránh mất ổn định hệ điều hành.\n\nBạn vẫn muốn gửi yêu cầu?")
+                : (L"Bạn có chắc chắn muốn kết thúc (Kill) tiến trình '" + row.appDisplayName + L"' (PID: " + std::to_wstring(row.pid) + L") không?");
             if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Xác nhận kết thúc tác vụ", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
                 uint32_t p = row.pid;
                 g_client->SendPacket(Protocol::MSG_KILL_PROCESS, (char*)&p, sizeof(p));

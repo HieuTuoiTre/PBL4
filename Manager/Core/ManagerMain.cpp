@@ -54,10 +54,22 @@ std::string GetManagerSessionToken() {
 
 ConnectResult ConnectAllDetailed(const std::string& ip, std::string& outError) {
 
-    // 1. Thử kết nối kênh Quản trị (Port 8080) và thực hiện xác thực Challenge-Response HMAC (không truyền PIN bản rõ)
+    // Chế độ tương thích VNC thuần (TightVNC / RealVNC Server): kết nối trực tiếp cổng 5900
+    if (RfbClient::IsCompatibilityMode()) {
+        RfbClient::ClearMediaEncryption();
+        std::string rfbError = "";
+        if (!RfbClient::Connect(ip, Rfb::PORT_VNC, rfbError)) {
+            outError = "Kết nối VNC (Port 5900) thất bại: " + (rfbError.empty() ? "Không phản hồi" : rfbError);
+            return ConnectResult::NetworkError;
+        }
+        return ConnectResult::Success;
+    }
+
+    // 1. Thử kết nối kênh Quản trị (Port 8080) và thực hiện xác thực 2 chiều PBKDF2 + HMAC-SHA256
     bool ctrlOk = false;
     bool fatalAuthError = false;
     std::string authError = "";
+    Crypto::SessionKeyMaterial sessionMaterial;
     if (g_controlClient.Connect(ip, Protocol::PORT_CONTROL)) {
         SOCKET ctrlSock = g_controlClient.GetConnectSocket();
 
@@ -110,17 +122,14 @@ ConnectResult ConnectAllDetailed(const std::string& ip, std::string& outError) {
                         authReq.clientVersion = Protocol::PROTOCOL_VERSION;
                         Crypto::GenerateRandomBytes(authReq.clientChallenge, sizeof(authReq.clientChallenge));
 
-                        uint8_t salt[32];
-                        std::memcpy(salt, authReq.clientChallenge, 16);
-                        std::memcpy(salt + 16, chal.serverChallenge, 16);
-
-                        uint8_t proof[Crypto::SHA256_DIGEST_SIZE];
-                        Crypto::HmacSha256(
-                            reinterpret_cast<const uint8_t*>(g_managerSessionToken.data()),
-                            g_managerSessionToken.size(),
-                            salt, sizeof(salt), proof
+                        Crypto::DeriveSessionMaterial(
+                            g_managerSessionToken,
+                            authReq.clientVersion,
+                            authReq.clientChallenge,
+                            chal.serverChallenge,
+                            sessionMaterial
                         );
-                        std::memcpy(authReq.sessionToken, proof, sizeof(proof));
+                        std::memcpy(authReq.sessionToken, sessionMaterial.clientProof, Crypto::SHA256_DIGEST_SIZE);
 
                         if (g_controlClient.SendPacket(Protocol::MSG_AUTH_REQUEST, (const char*)&authReq, sizeof(authReq))) {
                             if (waitReadable(ctrlSock, 3)) {
@@ -131,16 +140,19 @@ ConnectResult ConnectAllDetailed(const std::string& ip, std::string& outError) {
                                     Protocol::AuthResponsePayload authResp = {0};
                                     if (g_controlClient.ReceiveExact((char*)&authResp, sizeof(authResp))) {
                                         authResp.message[sizeof(authResp.message) - 1] = '\0';
-                                        if (authResp.status == Protocol::AUTH_SUCCESS &&
-                                            Crypto::ConstantTimeCompare(authResp.serverChallenge, chal.serverChallenge, 16)) {
-                                            uint8_t sessionKey[Crypto::KEY_SIZE];
-                                            Crypto::DeriveKey(g_managerSessionToken, salt, sizeof(salt), sessionKey);
-                                            g_controlClient.SetSessionKey(sessionKey);
-                                            std::memset(sessionKey, 0, sizeof(sessionKey));
+                                        bool serverChallengeOk = Crypto::ConstantTimeCompare(authResp.serverChallenge, chal.serverChallenge, 16);
+                                        bool serverProofOk = Crypto::ConstantTimeCompare(authResp.serverProof, sessionMaterial.serverProof, Crypto::SHA256_DIGEST_SIZE);
+                                        if (authResp.status == Protocol::AUTH_SUCCESS && serverChallengeOk && serverProofOk) {
+                                            g_controlClient.SetSessionKey(sessionMaterial.controlKey,
+                                                                          ControlEnvelope::DIR_CTRL_M2C,
+                                                                          ControlEnvelope::DIR_CTRL_C2M);
                                             ctrlOk = true;
+                                        } else if (authResp.status == Protocol::AUTH_SUCCESS) {
+                                            authError = "Xác thực máy Client thất bại (nghi ngờ giả mạo máy chủ / sai serverProof)!";
+                                            fatalAuthError = true;
                                         } else {
                                             authError = mapAuthError(authResp);
-                                            fatalAuthError = (authResp.status == Protocol::AUTH_SUCCESS) || isFatalAuthStatus(authResp.status);
+                                            fatalAuthError = isFatalAuthStatus(authResp.status);
                                         }
                                     }
                                 }
@@ -166,23 +178,36 @@ ConnectResult ConnectAllDetailed(const std::string& ip, std::string& outError) {
     }
 
     if (!ctrlOk) {
+        sessionMaterial.Clear();
         outError = authError.empty() ? "Xác thực phiên trên cổng 8080 thất bại!" : authError;
         return fatalAuthError ? ConnectResult::AuthFatalError : ConnectResult::NetworkError;
     }
 
-    // 2. Sau khi xác thực cổng 8080 thành công, Client đã cấp quyền cho IP này trên cổng RFB 5900.
-    // Tiến hành kết nối chuẩn RFB 3.8 (Port 5900):
+    // 2. Sau khi xác thực 2 chiều trên cổng 8080 thành công, kết nối RFB 5900 với mã hóa ChaCha20-Poly1305
+    RfbClient::SetMediaEncryption(sessionMaterial.rfbKey, sessionMaterial.mediaToken);
     std::string rfbError = "";
     bool rfbOk = RfbClient::Connect(ip, Rfb::PORT_VNC, rfbError);
     if (!rfbOk) {
+        sessionMaterial.Clear();
+        RfbClient::ClearMediaEncryption();
         g_controlClient.Close();
         outError = "Kết nối màn hình RFB (Port 5900) thất bại: " + (rfbError.empty() ? "Không phản hồi" : rfbError) + "\n"
                    "Vui lòng kiểm tra cổng 5900 không bị tường lửa chặn.";
         return ConnectResult::NetworkError;
     }
 
-    // 3. Kết nối kênh Audio nếu Client đang chạy
-    g_audioClient.Connect(ip, Protocol::PORT_AUDIO);
+    // 3. Kết nối kênh Audio (Port 8082) và gửi gói MSG_MEDIA_BIND mã hóa
+    if (g_audioClient.Connect(ip, Protocol::PORT_AUDIO)) {
+        g_audioClient.SetSessionKey(sessionMaterial.audioKey,
+                                    ControlEnvelope::DIR_AUDIO_M2C,
+                                    ControlEnvelope::DIR_AUDIO_C2M);
+        if (!g_audioClient.SendPacket(Protocol::MSG_MEDIA_BIND,
+                                      reinterpret_cast<const char*>(sessionMaterial.mediaToken),
+                                      Crypto::KEY_SIZE)) {
+            g_audioClient.Close();
+        }
+    }
+    sessionMaterial.Clear();
     return ConnectResult::Success;
 }
 
@@ -192,6 +217,7 @@ bool ConnectAll(const std::string& ip, std::string& outError) {
 
 void CloseAll() {
     RfbClient::Disconnect();
+    RfbClient::ClearMediaEncryption();
     g_controlClient.Close();
     g_audioClient.Close();
 }
@@ -218,7 +244,9 @@ void RunReconnectLoop(std::string ip) {
 
         if (res == ConnectResult::Success) {
             RfbClient::Start();
-            DataReceiver::Start(&g_controlClient, &g_audioClient);
+            if (!RfbClient::IsCompatibilityMode()) {
+                DataReceiver::Start(&g_controlClient, &g_audioClient);
+            }
             g_reconnectActive.store(false, std::memory_order_release);
             RemoteWindow::NotifyReconnectSuccess(RfbClient::GetServerWidth(), RfbClient::GetServerHeight());
             return;
@@ -323,7 +351,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         RfbClient::Start();
 
-        DataReceiver::Start(&g_controlClient, &g_audioClient);
+        if (!RfbClient::IsCompatibilityMode()) {
+            DataReceiver::Start(&g_controlClient, &g_audioClient);
+        }
 
         MSG msg;
 

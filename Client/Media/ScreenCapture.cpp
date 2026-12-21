@@ -132,7 +132,7 @@ namespace {
     // Forward declarations for fallback engine
     bool InitGdi();
     void CleanupGdi();
-    bool CaptureGdiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight);
+    bool CaptureGdiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight, bool encodeJpeg);
 
     // ==========================================
     // 1. DIRECTX 11 DESKTOP DUPLICATION (GPU)
@@ -324,7 +324,7 @@ namespace {
         return true;
     }
 
-    bool CaptureDxgiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight) {
+    bool CaptureDxgiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight, bool encodeJpeg) {
         if (!g_dxgiDupl || !g_stagingTexture || !g_tjCompressor) {
             // Chỉ thử tái khởi tạo DXGI tối đa 3 lần (mỗi lần cách 5 giây) để tránh spam tạo/hủy D3D11Device gây giật khựng
             if (g_dxgiRetryFailures < MAX_DXGI_RETRIES) {
@@ -341,15 +341,15 @@ namespace {
                             Diagnostics::LogEvent("capture_engine", "DXGI retry limit reached; staying on GDI fallback");
                         }
                         InitGdi();
-                        return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                        return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
                     }
                 } else {
                     InitGdi();
-                    return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                    return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
                 }
             } else {
                 InitGdi();
-                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
             }
         }
 
@@ -385,6 +385,7 @@ namespace {
                                                 outBuffer, outX, outY, outWidth, outHeight);
                 }
             }
+            if (!encodeJpeg) return false;
             return TryEncodePendingRefinement(
                 g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
                 outBuffer, outX, outY, outWidth, outHeight
@@ -399,7 +400,7 @@ namespace {
             CleanupDxgi();
             g_lastDxgiRetryTime = std::chrono::steady_clock::now();
             InitGdi();
-            return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
         }
 
         if (FAILED(hr) || !desktopResource) {
@@ -576,6 +577,7 @@ namespace {
         }
 
         if (minX > maxX || minY > maxY) {
+            if (!encodeJpeg) return false;
             return TryEncodePendingRefinement(
                 g_dxgiPrevPixels.data(), g_dxgiWidth, g_dxgiHeight,
                 outBuffer, outX, outY, outWidth, outHeight
@@ -593,6 +595,11 @@ namespace {
         outY = alignedY;
         outWidth = alignedW;
         outHeight = alignedH;
+
+        if (!encodeJpeg) {
+            outBuffer.clear();
+            return true;
+        }
 
         const unsigned char* cropStartPtr =
             reinterpret_cast<const unsigned char*>(&g_dxgiPrevPixels[static_cast<size_t>(outY) * g_dxgiWidth + outX]);
@@ -702,7 +709,7 @@ namespace {
         return true;
     }
 
-    bool CaptureGdiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight) {
+    bool CaptureGdiFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight, bool encodeJpeg) {
         HDC hScreenDC = GetDC(NULL);
         if (!hScreenDC) return false;
 
@@ -749,6 +756,7 @@ namespace {
         }
 
         if (minX > maxX || minY > maxY) {
+            if (!encodeJpeg) return false;
             return TryEncodePendingRefinement(
                 g_gdiPrevPixels.data(), g_gdiWidth, g_gdiHeight,
                 outBuffer, outX, outY, outWidth, outHeight
@@ -766,6 +774,11 @@ namespace {
         outY = alignedY;
         outWidth = alignedW;
         outHeight = alignedH;
+
+        if (!encodeJpeg) {
+            outBuffer.clear();
+            return true;
+        }
 
         const unsigned char* cropStartPtr = (const unsigned char*)(g_dibPixels + (outY * g_gdiWidth) + outX);
         int pitch = g_gdiWidth * 4;
@@ -835,17 +848,17 @@ namespace ScreenCapture {
         return true;
     }
 
-    bool CaptureFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight) {
+    bool CaptureFrame(std::vector<char>& outBuffer, int& outX, int& outY, int& outWidth, int& outHeight, bool encodeJpeg) {
         if (!g_isInitialized) return false;
 
         if (g_useDxgi) {
-            bool ok = CaptureDxgiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            bool ok = CaptureDxgiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
             if (!ok && !g_dxgiDupl) {
-                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+                return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
             }
             return ok;
         } else {
-            return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight);
+            return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
         }
     }
 

@@ -223,9 +223,9 @@ namespace Crypto {
         std::memset(innerHash, 0, sizeof(innerHash));
     }
 
-    void DeriveKey(const std::string& passwordOrToken, const uint8_t* salt, size_t saltLen, uint8_t outKey[KEY_SIZE]) {
-        // PBKDF2-HMAC-SHA256 with 10,000 iterations (single 32-byte block INT_32_BE(1))
-        constexpr uint32_t PBKDF2_ITERATIONS = 10000;
+    void DeriveKeyWithIterations(const std::string& passwordOrToken, const uint8_t* salt, size_t saltLen,
+                                 uint32_t iterations, uint8_t outKey[KEY_SIZE]) {
+        if (iterations == 0) iterations = 1;
         const uint8_t* pwdBytes = reinterpret_cast<const uint8_t*>(passwordOrToken.data());
         size_t pwdLen = passwordOrToken.size();
 
@@ -244,7 +244,7 @@ namespace Crypto {
         HmacSha256(pwdBytes, pwdLen, initMsg.data(), initMsg.size(), u);
         std::memcpy(t, u, SHA256_DIGEST_SIZE);
 
-        for (uint32_t iter = 1; iter < PBKDF2_ITERATIONS; ++iter) {
+        for (uint32_t iter = 1; iter < iterations; ++iter) {
             HmacSha256(pwdBytes, pwdLen, u, SHA256_DIGEST_SIZE, u);
             for (size_t j = 0; j < SHA256_DIGEST_SIZE; ++j) {
                 t[j] ^= u[j];
@@ -252,8 +252,68 @@ namespace Crypto {
         }
 
         std::memcpy(outKey, t, KEY_SIZE);
-        std::memset(u, 0, sizeof(u));
-        std::memset(t, 0, sizeof(t));
+        SecureZero(u, sizeof(u));
+        SecureZero(t, sizeof(t));
+    }
+
+    void DeriveKey(const std::string& passwordOrToken, const uint8_t* salt, size_t saltLen, uint8_t outKey[KEY_SIZE]) {
+        // PBKDF2-HMAC-SHA256 with 10,000 iterations (single 32-byte block INT_32_BE(1))
+        constexpr uint32_t PBKDF2_ITERATIONS = 10000;
+        DeriveKeyWithIterations(passwordOrToken, salt, saltLen, PBKDF2_ITERATIONS, outKey);
+    }
+
+    void DeriveSessionMaterial(const std::string& pin,
+                               uint32_t clientVersion,
+                               const uint8_t clientChallenge[16],
+                               const uint8_t serverChallenge[16],
+                               SessionKeyMaterial& outMaterial,
+                               uint32_t pbkdf2Iterations) {
+        outMaterial.Clear();
+        if (!clientChallenge || !serverChallenge) return;
+
+        uint8_t salt[32];
+        std::memcpy(salt, clientChallenge, 16);
+        std::memcpy(salt + 16, serverChallenge, 16);
+
+        uint8_t transcript[36];
+        transcript[0] = static_cast<uint8_t>(clientVersion & 0xFF);
+        transcript[1] = static_cast<uint8_t>((clientVersion >> 8) & 0xFF);
+        transcript[2] = static_cast<uint8_t>((clientVersion >> 16) & 0xFF);
+        transcript[3] = static_cast<uint8_t>((clientVersion >> 24) & 0xFF);
+        std::memcpy(transcript + 4, salt, 32);
+
+        DeriveKeyWithIterations(pin, salt, sizeof(salt), pbkdf2Iterations, outMaterial.masterKey);
+
+        auto deriveLabeled = [&](const char* label, uint8_t outBuf[SHA256_DIGEST_SIZE]) {
+            size_t labelLen = std::strlen(label);
+            std::vector<uint8_t> msg(labelLen + sizeof(transcript));
+            std::memcpy(msg.data(), label, labelLen);
+            std::memcpy(msg.data() + labelLen, transcript, sizeof(transcript));
+            HmacSha256(outMaterial.masterKey, KEY_SIZE, msg.data(), msg.size(), outBuf);
+        };
+
+        deriveLabeled("LR-CLI-AUTH-V2", outMaterial.clientProof);
+        deriveLabeled("LR-SRV-AUTH-V2", outMaterial.serverProof);
+        deriveLabeled("LR-CTRL-KEY-V2", outMaterial.controlKey);
+        deriveLabeled("LR-RFB-KEY-V2",  outMaterial.rfbKey);
+        deriveLabeled("LR-AUD-KEY-V2",  outMaterial.audioKey);
+        deriveLabeled("LR-MED-TOK-V2",  outMaterial.mediaToken);
+
+        SecureZero(salt, sizeof(salt));
+        SecureZero(transcript, sizeof(transcript));
+    }
+
+    void ComputeRfbBindProof(const uint8_t rfbKey[KEY_SIZE],
+                             const uint8_t mediaToken[KEY_SIZE],
+                             uint8_t outProof[SHA256_DIGEST_SIZE]) {
+        if (!rfbKey || !mediaToken || !outProof) return;
+        static const char kLabel[] = "LR-RFB-BIND-V2";
+        constexpr size_t kLabelLen = 14;
+        uint8_t msg[kLabelLen + KEY_SIZE];
+        std::memcpy(msg, kLabel, kLabelLen);
+        std::memcpy(msg + kLabelLen, mediaToken, KEY_SIZE);
+        HmacSha256(rfbKey, KEY_SIZE, msg, sizeof(msg), outProof);
+        SecureZero(msg, sizeof(msg));
     }
 
     // =========================================================================

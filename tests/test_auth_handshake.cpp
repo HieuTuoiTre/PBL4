@@ -43,31 +43,26 @@ void TestValidAuthAndEncryption() {
         Protocol::AuthRequestPayload req;
         TEST_ASSERT(server.ReceiveExact((char*)&req, sizeof(req)), "Server failed to read payload");
 
-        // Verify HMAC-SHA256(PIN, clientChallenge || serverChallenge)
-        uint8_t salt[32];
-        std::memcpy(salt, req.clientChallenge, 16);
-        std::memcpy(salt + 16, challenge.serverChallenge, 16);
-
+        // Verify V2 mutual-auth clientProof derived from PBKDF2-HMAC-SHA256
         std::string pin = "482910";
-        uint8_t expectedProof[Crypto::SHA256_DIGEST_SIZE];
-        Crypto::HmacSha256(reinterpret_cast<const uint8_t*>(pin.data()), pin.size(),
-                           salt, sizeof(salt), expectedProof);
+        Crypto::SessionKeyMaterial srvMat;
+        Crypto::DeriveSessionMaterial(pin, req.clientVersion, req.clientChallenge, challenge.serverChallenge, srvMat);
         TEST_ASSERT(Crypto::ConstantTimeCompare(reinterpret_cast<const uint8_t*>(req.sessionToken),
-                                                expectedProof, Crypto::SHA256_DIGEST_SIZE),
-                    "HMAC proof mismatch");
+                                                srvMat.clientProof, Crypto::SHA256_DIGEST_SIZE),
+                    "V2 clientProof mismatch");
 
-        // 2. Respond MSG_AUTH_RESPONSE (SUCCESS) echoing serverChallenge
+        // 2. Respond MSG_AUTH_RESPONSE (SUCCESS) echoing serverChallenge and serverProof
         Protocol::AuthResponsePayload resp = {0};
         resp.status = Protocol::AUTH_SUCCESS;
         strncpy_s(resp.message, "Authenticated successfully", sizeof(resp.message) - 1);
         std::memcpy(resp.serverChallenge, challenge.serverChallenge, sizeof(resp.serverChallenge));
+        std::memcpy(resp.serverProof, srvMat.serverProof, sizeof(resp.serverProof));
         TEST_ASSERT(server.SendPacket(Protocol::MSG_AUTH_RESPONSE, (const char*)&resp, sizeof(resp)),
                     "Server failed to send AUTH_SUCCESS");
 
-        // 3. Derive session key using PIN + salt (clientChallenge + serverChallenge)
-        uint8_t sessionKey[Crypto::KEY_SIZE];
-        Crypto::DeriveKey(pin, salt, sizeof(salt), sessionKey);
-        server.SetSessionKey(sessionKey);
+        // 3. Activate sequenced controlKey
+        server.SetSessionKey(srvMat.controlKey, ControlEnvelope::DIR_CTRL_C2M, ControlEnvelope::DIR_CTRL_M2C);
+        srvMat.Clear();
 
         // 4. In-session receive encrypted ping
         Protocol::PacketHeader encHdr;
@@ -79,11 +74,7 @@ void TestValidAuthAndEncryption() {
 
         Protocol::PacketHeader innerHdr;
         std::vector<uint8_t> plain;
-        uint8_t srvKeyCopy[Crypto::KEY_SIZE];
-        TEST_ASSERT(server.CopySessionKey(srvKeyCopy), "CopySessionKey failed");
-        TEST_ASSERT(ControlEnvelope::UnwrapPacket(srvKeyCopy,
-                                                 (const uint8_t*)cipherBuf.data(),
-                                                 encHdr.size, innerHdr, plain),
+        TEST_ASSERT(server.UnwrapReceivedEncrypted((const uint8_t*)cipherBuf.data(), encHdr.size, innerHdr, plain),
                     "Failed to unwrap encrypted ping");
         TEST_ASSERT(innerHdr.type == Protocol::MSG_PING, "Inner message must be MSG_PING");
 
@@ -115,17 +106,16 @@ void TestValidAuthAndEncryption() {
     std::memcpy(cliSalt + 16, challenge.serverChallenge, 16);
 
     std::string pin = "482910";
-    uint8_t proof[Crypto::SHA256_DIGEST_SIZE];
-    Crypto::HmacSha256(reinterpret_cast<const uint8_t*>(pin.data()), pin.size(),
-                       cliSalt, sizeof(cliSalt), proof);
-    std::memcpy(req.sessionToken, proof, Crypto::SHA256_DIGEST_SIZE);
+    Crypto::SessionKeyMaterial cliMat;
+    Crypto::DeriveSessionMaterial(pin, req.clientVersion, req.clientChallenge, challenge.serverChallenge, cliMat);
+    std::memcpy(req.sessionToken, cliMat.clientProof, Crypto::SHA256_DIGEST_SIZE);
     TEST_ASSERT(std::memcmp(req.sessionToken, pin.data(), pin.size()) != 0,
                 "Raw PIN must never appear in AuthRequestPayload");
 
     TEST_ASSERT(client.SendPacket(Protocol::MSG_AUTH_REQUEST, (const char*)&req, sizeof(req)),
                 "Client failed to send MSG_AUTH_REQUEST");
 
-    // 2. Read MSG_AUTH_RESPONSE
+    // 2. Read MSG_AUTH_RESPONSE and verify mutual-auth serverProof
     Protocol::PacketHeader respHdr;
     TEST_ASSERT(client.ReceiveExact((char*)&respHdr, sizeof(respHdr)), "Client failed to read auth response header");
     TEST_ASSERT(respHdr.type == Protocol::MSG_AUTH_RESPONSE, "Expected MSG_AUTH_RESPONSE");
@@ -135,15 +125,12 @@ void TestValidAuthAndEncryption() {
     TEST_ASSERT(resp.status == Protocol::AUTH_SUCCESS, "Expected AUTH_SUCCESS");
     TEST_ASSERT(std::memcmp(resp.serverChallenge, challenge.serverChallenge, 16) == 0,
                 "AUTH_SUCCESS serverChallenge mismatch");
+    TEST_ASSERT(Crypto::ConstantTimeCompare(resp.serverProof, cliMat.serverProof, Crypto::SHA256_DIGEST_SIZE),
+                "AUTH_SUCCESS serverProof mismatch");
 
-    // 3. Derive and activate session key on client using mixed salt
-    uint8_t salt[32];
-    std::memcpy(salt, req.clientChallenge, 16);
-    std::memcpy(salt + 16, resp.serverChallenge, 16);
-
-    uint8_t sessionKey[Crypto::KEY_SIZE];
-    Crypto::DeriveKey("482910", salt, sizeof(salt), sessionKey);
-    client.SetSessionKey(sessionKey);
+    // 3. Activate sequenced controlKey on client
+    client.SetSessionKey(cliMat.controlKey, ControlEnvelope::DIR_CTRL_M2C, ControlEnvelope::DIR_CTRL_C2M);
+    cliMat.Clear();
 
     // 4. Send encrypted ping
     TEST_ASSERT(client.SendPacket(Protocol::MSG_PING, nullptr, 0), "Client failed to send encrypted ping");
@@ -158,13 +145,8 @@ void TestValidAuthAndEncryption() {
 
     Protocol::PacketHeader innerPong;
     std::vector<uint8_t> plainPong;
-    uint8_t cliKeyCopy[Crypto::KEY_SIZE];
-    TEST_ASSERT(client.CopySessionKey(cliKeyCopy), "CopySessionKey failed");
-    TEST_ASSERT(ControlEnvelope::UnwrapPacket(cliKeyCopy,
-                                            (const uint8_t*)pongCipher.data(),
-                                            pongHdr.size, innerPong, plainPong),
+    TEST_ASSERT(client.UnwrapReceivedEncrypted((const uint8_t*)pongCipher.data(), pongHdr.size, innerPong, plainPong),
                 "Client failed to unwrap encrypted pong");
-    Crypto::SecureZero(cliKeyCopy, sizeof(cliKeyCopy));
     TEST_ASSERT(innerPong.type == Protocol::MSG_PONG, "Inner message must be MSG_PONG");
 
     srvThread.join();

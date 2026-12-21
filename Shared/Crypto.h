@@ -89,6 +89,53 @@ namespace Crypto {
     void DeriveKey(const std::string& passwordOrToken, const uint8_t* salt, size_t saltLen, uint8_t outKey[KEY_SIZE]);
 
     /**
+     * @brief Configurable PBKDF2-HMAC-SHA256 derivation (single 32-byte block).
+     */
+    void DeriveKeyWithIterations(const std::string& passwordOrToken, const uint8_t* salt, size_t saltLen,
+                                 uint32_t iterations, uint8_t outKey[KEY_SIZE]);
+
+    /**
+     * @brief Domain-separated V2 session key material derived from PIN + handshake transcript.
+     */
+    struct SessionKeyMaterial {
+        uint8_t masterKey[KEY_SIZE] = {0};
+        uint8_t controlKey[KEY_SIZE] = {0};
+        uint8_t rfbKey[KEY_SIZE] = {0};
+        uint8_t audioKey[KEY_SIZE] = {0};
+        uint8_t mediaToken[KEY_SIZE] = {0};
+        uint8_t clientProof[SHA256_DIGEST_SIZE] = {0};
+        uint8_t serverProof[SHA256_DIGEST_SIZE] = {0};
+
+        void Clear() {
+            SecureZero(masterKey, sizeof(masterKey));
+            SecureZero(controlKey, sizeof(controlKey));
+            SecureZero(rfbKey, sizeof(rfbKey));
+            SecureZero(audioKey, sizeof(audioKey));
+            SecureZero(mediaToken, sizeof(mediaToken));
+            SecureZero(clientProof, sizeof(clientProof));
+            SecureZero(serverProof, sizeof(serverProof));
+        }
+    };
+
+    /**
+     * @brief Derives mutual-auth proofs and independent channel keys (Control, RFB, Audio, MediaBind)
+     *        from PBKDF2-HMAC-SHA256(PIN, clientChallenge || serverChallenge) bound to protocol transcript.
+     */
+    void DeriveSessionMaterial(const std::string& pin,
+                               uint32_t clientVersion,
+                               const uint8_t clientChallenge[16],
+                               const uint8_t serverChallenge[16],
+                               SessionKeyMaterial& outMaterial,
+                               uint32_t pbkdf2Iterations = 10000);
+
+    /**
+     * @brief Computes the RFB media-binding proof sent during SECURITY_LANREMOTE_AEAD negotiation.
+     */
+    void ComputeRfbBindProof(const uint8_t rfbKey[KEY_SIZE],
+                             const uint8_t mediaToken[KEY_SIZE],
+                             uint8_t outProof[SHA256_DIGEST_SIZE]);
+
+    /**
      * @brief Encrypts plaintext buffer using ChaCha20-Poly1305 AEAD (RFC 8439) with a generated 12-byte random Nonce/IV.
      *
      * Wire format of `outCipher`:

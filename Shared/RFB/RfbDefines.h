@@ -14,9 +14,10 @@ namespace Rfb {
 
     // RFC 6143 §7.1.2 & §7.2.2 - Security Types
     enum SecurityType : uint8_t {
-        SECURITY_INVALID  = 0,
-        SECURITY_NONE     = 1,
-        SECURITY_VNC_AUTH = 2
+        SECURITY_INVALID        = 0,
+        SECURITY_NONE           = 1,
+        SECURITY_VNC_AUTH       = 2,
+        SECURITY_LANREMOTE_AEAD = 128 // Private extension: bound to TCP 8080 session + ChaCha20-Poly1305 stream
     };
 
     // RFC 6143 §7.1.3 - Security Result

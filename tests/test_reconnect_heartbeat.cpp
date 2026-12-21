@@ -155,7 +155,7 @@ int TestHeartbeatPingPongEncrypted() {
             if (hdr.size > 0 && !server.ReceiveExact(buf.data(), static_cast<int>(hdr.size))) break;
             if (hdr.type == Protocol::MSG_ENCRYPTED_CONTROL) {
                 Protocol::PacketHeader innerHdr = {};
-                if (!ControlEnvelope::UnwrapPacket(key, reinterpret_cast<const uint8_t*>(buf.data()), hdr.size, innerHdr, plain)) {
+                if (!server.UnwrapReceivedEncrypted(reinterpret_cast<const uint8_t*>(buf.data()), hdr.size, innerHdr, plain)) {
                     break;
                 }
                 if (innerHdr.type == Protocol::MSG_PING) {

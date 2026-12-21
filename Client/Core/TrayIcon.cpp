@@ -12,6 +12,11 @@ namespace{
     constexpr UINT ID_TRAY_PIN_INFO = 1002;
     constexpr UINT ID_TRAY_COPY_PIN = 1003;
     constexpr UINT ID_TRAY_NEW_PIN = 1004;
+    constexpr UINT ID_TRAY_DISCONNECT = 1005;
+    constexpr UINT ID_TRAY_TOGGLE_CONSENT = 1006;
+    constexpr UINT ID_TRAY_TOGGLE_AUDIO = 1007;
+    constexpr UINT ID_TRAY_TOGGLE_CLIPBOARD = 1008;
+    constexpr UINT ID_TRAY_TOGGLE_VNC_COMPAT = 1009;
 
     constexpr UINT TRAY_ICON_ID = 1;
 
@@ -131,12 +136,23 @@ namespace {
         std::wstring pinW = std::wstring(g_currentPin.begin(), g_currentPin.end());
         std::wstring pinTitle = L"Mã PIN: " + (pinW.empty() ? L"(Chưa tạo)" : pinW);
 
-        // 2. Thêm các mục menu
+        // 2. Thêm các mục menu (tích hợp kiểm soát quyền riêng tư & ngắt phiên phía Client)
         InsertMenuW(hMenu, 0, MF_BYPOSITION | MF_GRAYED | MF_STRING, ID_TRAY_PIN_INFO, pinTitle.c_str());
         InsertMenuW(hMenu, 1, MF_BYPOSITION | MF_STRING, ID_TRAY_COPY_PIN, L"Sao chép mã PIN");
         InsertMenuW(hMenu, 2, MF_BYPOSITION | MF_STRING, ID_TRAY_NEW_PIN, L"Đổi mã PIN mới");
-        InsertMenuW(hMenu, 3, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
-        InsertMenuW(hMenu, 4, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Thoát");
+        UINT discFlags = MF_BYPOSITION | MF_STRING | (SessionManager::IsConnected() ? MF_ENABLED : MF_GRAYED);
+        InsertMenuW(hMenu, 3, discFlags, ID_TRAY_DISCONNECT, L"Ngắt phiên điều khiển hiện tại");
+        InsertMenuW(hMenu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
+        InsertMenuW(hMenu, 5, MF_BYPOSITION | MF_STRING | (SessionManager::IsRequireUserConsent() ? MF_CHECKED : MF_UNCHECKED),
+                    ID_TRAY_TOGGLE_CONSENT, L"Yêu cầu xác nhận khi kết nối");
+        InsertMenuW(hMenu, 6, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowAudio() ? MF_CHECKED : MF_UNCHECKED),
+                    ID_TRAY_TOGGLE_AUDIO, L"Cho phép truyền âm thanh");
+        InsertMenuW(hMenu, 7, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowClipboard() ? MF_CHECKED : MF_UNCHECKED),
+                    ID_TRAY_TOGGLE_CLIPBOARD, L"Cho phép đồng bộ Clipboard");
+        InsertMenuW(hMenu, 8, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowPlainVncCompat() ? MF_CHECKED : MF_UNCHECKED),
+                    ID_TRAY_TOGGLE_VNC_COMPAT, L"Cho phép VNC tương thích (không mã hóa)");
+        InsertMenuW(hMenu, 9, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
+        InsertMenuW(hMenu, 10, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Thoát");
 
         // 3. Lấy vị trí hiện tại của con trỏ chuột trên màn hình
         POINT pt;
@@ -196,6 +212,16 @@ namespace {
                 TrayIcon::SetPin(newPin);
                 TrayIcon::ShowPinNotification();
                 ClipboardManager::WriteText(hWnd, newPin);
+            } else if (cmd == ID_TRAY_DISCONNECT) {
+                SessionManager::DisconnectCurrentSession("tray_menu_disconnect");
+            } else if (cmd == ID_TRAY_TOGGLE_CONSENT) {
+                SessionManager::SetRequireUserConsent(!SessionManager::IsRequireUserConsent());
+            } else if (cmd == ID_TRAY_TOGGLE_AUDIO) {
+                SessionManager::SetAllowAudio(!SessionManager::IsAllowAudio());
+            } else if (cmd == ID_TRAY_TOGGLE_CLIPBOARD) {
+                SessionManager::SetAllowClipboard(!SessionManager::IsAllowClipboard());
+            } else if (cmd == ID_TRAY_TOGGLE_VNC_COMPAT) {
+                SessionManager::SetAllowPlainVncCompat(!SessionManager::IsAllowPlainVncCompat());
             }
             break;
         }

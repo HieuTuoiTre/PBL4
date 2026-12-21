@@ -91,6 +91,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     });
 
     // 4.1 Khởi động chuẩn giao thức VNC / RFB 3.8 trên cổng 5900
+    if (lpCmdLine && std::string(lpCmdLine).find("--allow-vnc-compat") != std::string::npos) {
+        SessionManager::SetAllowPlainVncCompat(true);
+        RfbServer::SetAllowPlainVnc(true);
+        Diagnostics::LogEvent("rfb_plain_vnc_compat", "enabled via --allow-vnc-compat");
+    }
     const bool rfbStarted = RfbServer::Start(Rfb::PORT_VNC);
     Diagnostics::LogEvent(rfbStarted ? "rfb_server_started" : "rfb_server_start_failed",
                           rfbStarted ? "listening on port 5900" : "failed to bind/listen on port 5900");

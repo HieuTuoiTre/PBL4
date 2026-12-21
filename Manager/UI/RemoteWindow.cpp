@@ -1766,7 +1766,6 @@ namespace RemoteWindow {
                         (size_t)delta.width * sizeof(uint32_t));
         }
 
-        g_streamFrameCount++;
         g_lastFrameTimeMs.store(GetTickCount64(), std::memory_order_relaxed);
 
         LeaveCriticalSection(&g_cs);
@@ -1782,6 +1781,12 @@ namespace RemoteWindow {
     }
 
     void PresentFrame() {
+        EnsureCriticalSection();
+        EnterCriticalSection(&g_cs);
+        g_streamFrameCount++;
+        g_lastFrameTimeMs.store(GetTickCount64(), std::memory_order_relaxed);
+        LeaveCriticalSection(&g_cs);
+
         if (g_hVideoWnd) {
             bool expected = false;
             if (g_paintPending.compare_exchange_strong(expected, true)) {
@@ -1830,7 +1835,6 @@ namespace RemoteWindow {
                         &rawPixels[r * w],
                         w * sizeof(uint32_t));
         }
-        g_streamFrameCount++;
         g_lastFrameTimeMs.store(GetTickCount64(), std::memory_order_relaxed);
         LeaveCriticalSection(&g_cs);
 
