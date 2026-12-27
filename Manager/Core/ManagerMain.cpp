@@ -332,6 +332,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         };
 
         DataReceiver::SetDisconnectCallback(onAnyDisconnect);
+        DataReceiver::SetRemoteDisconnectCallback([](const std::string& reason) {
+            bool expected = false;
+            if (!g_sessionEnding.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                return;
+            }
+            g_reconnectActive.store(false, std::memory_order_release);
+            g_controlClient.Close();
+            g_audioClient.Close();
+            RemoteWindow::NotifySessionTerminated(reason);
+        });
         RfbClient::SetDisconnectCallback(onAnyDisconnect);
 
         RemoteWindow::SetReconnectCallbacks(
@@ -364,6 +374,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         g_sessionEnding.store(true, std::memory_order_release);
         DataReceiver::SetDisconnectCallback(nullptr);
+        DataReceiver::SetRemoteDisconnectCallback(nullptr);
         RfbClient::SetDisconnectCallback(nullptr);
         g_controlClient.Close();
         g_audioClient.Close();

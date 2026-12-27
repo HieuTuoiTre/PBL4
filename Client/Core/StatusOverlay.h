@@ -11,7 +11,8 @@
 enum class OverlayState {
     Disconnected,           // No active session
     ConnectedViewing,       // Manager is connected/watching, input idle
-    ConnectedControlling    // Manager is actively injecting input/controlling
+    ConnectedControlling,   // Manager is actively injecting input/controlling
+    ConnectedViewOnly       // Client explicitly locked remote control (View-Only enforced)
 };
 
 class StatusOverlay {

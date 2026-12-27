@@ -10,6 +10,8 @@ namespace DataReceiver {
 
     void SetDisconnectCallback(DisconnectCallback cb);
 
+    void SetRemoteDisconnectCallback(DisconnectCallback cb);
+
     void Start(TcpClient* controlClient, TcpClient* audioClient);
 
     void Stop();

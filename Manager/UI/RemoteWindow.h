@@ -29,5 +29,7 @@ namespace RemoteWindow {
 
     void NotifyReconnectFailed(const std::string& errorMessage);
 
+    void NotifySessionTerminated(const std::string& message);
+
     void Cleanup();
 }

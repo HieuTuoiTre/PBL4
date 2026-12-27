@@ -47,6 +47,7 @@ namespace {
     constexpr UINT WM_USER_RECONNECT_PROGRESS = WM_USER + 103;
     constexpr UINT WM_USER_RECONNECT_SUCCESS  = WM_USER + 104;
     constexpr UINT WM_USER_RECONNECT_FAILED   = WM_USER + 105;
+    constexpr UINT WM_USER_SESSION_TERMINATED = WM_USER + 106;
 
     static std::atomic<bool> g_paintPending(false);
     std::atomic<bool> g_isReconnecting(false);
@@ -1597,6 +1598,27 @@ namespace {
                 return 0;
             }
 
+            case WM_USER_SESSION_TERMINATED: {
+                std::unique_ptr<std::string> msgPtr(reinterpret_cast<std::string*>(lp));
+                g_isReconnecting.store(false, std::memory_order_release);
+                g_cancelBtnHover = false;
+                g_cancelBtnRect = {};
+                InputHandler::ReleaseModifiers();
+                FileExplorerWindow::OnConnectionLost();
+                if (g_hVideoWnd && IsWindow(g_hVideoWnd)) {
+                    InvalidateRect(g_hVideoWnd, NULL, FALSE);
+                }
+                InvalidateToolbar();
+                if (IsWindow(hwnd)) {
+                    std::wstring msgW = msgPtr
+                        ? Utils::Utf8ToWide(*msgPtr)
+                        : L"Phiên điều khiển đã kết thúc.";
+                    MessageBoxW(hwnd, msgW.c_str(), L"Phiên điều khiển đã kết thúc", MB_OK | MB_ICONINFORMATION);
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+
             case WM_CLOSE: {
                 if (g_onCancelSession) {
                     g_onCancelSession();
@@ -1906,6 +1928,14 @@ namespace RemoteWindow {
         std::string* errCopy = new std::string(errorMessage);
         if (!target || !IsWindow(target) || !PostMessageW(target, WM_USER_RECONNECT_FAILED, 0, reinterpret_cast<LPARAM>(errCopy))) {
             delete errCopy;
+        }
+    }
+
+    void NotifySessionTerminated(const std::string& message) {
+        HWND target = g_hwnd;
+        std::string* msgCopy = new std::string(message);
+        if (!target || !IsWindow(target) || !PostMessageW(target, WM_USER_SESSION_TERMINATED, 0, reinterpret_cast<LPARAM>(msgCopy))) {
+            delete msgCopy;
         }
     }
 }

@@ -26,6 +26,7 @@ namespace {
     std::atomic<bool> g_disconnectNotified(false);
     std::mutex g_cbMutex;
     DataReceiver::DisconnectCallback g_onDisconnect;
+    DataReceiver::DisconnectCallback g_onRemoteDisconnect;
 
     constexpr uint64_t HEARTBEAT_INTERVAL_MS = 2000;
     constexpr uint64_t HEARTBEAT_TIMEOUT_MS  = 7000;
@@ -40,6 +41,22 @@ namespace {
         {
             std::lock_guard<std::mutex> lock(g_cbMutex);
             cb = g_onDisconnect;
+        }
+        if (cb) {
+            cb(reason);
+        }
+    }
+
+    void NotifyRemoteDisconnectOnce(const std::string& reason) {
+        if (!g_isRunning.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!g_disconnectNotified.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        DataReceiver::DisconnectCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(g_cbMutex);
+            cb = g_onRemoteDisconnect ? g_onRemoteDisconnect : g_onDisconnect;
         }
         if (cb) {
             cb(reason);
@@ -202,6 +219,10 @@ namespace {
 
                 const char* innerData = (innerHdr.size > 0) ? (const char*)plainPayload.data() : nullptr;
                 g_lastControlRxMs.store(GetTickCount64(), std::memory_order_release);
+                if (innerHdr.type == Protocol::MSG_DISCONNECT) {
+                    NotifyRemoteDisconnectOnce("Người dùng tại máy Client đã chủ động ngắt phiên điều khiển.");
+                    break;
+                }
                 DispatchControlMessage(innerHdr.type, innerData, innerHdr.size);
             } else {
                 // C-3: Chặn hạ cấp gói tin rõ khi phiên đã kích hoạt mã hóa
@@ -210,6 +231,10 @@ namespace {
                 }
                 const char* rawData = (hdr.size > 0) ? rawBuf.data() : nullptr;
                 g_lastControlRxMs.store(GetTickCount64(), std::memory_order_release);
+                if (hdr.type == Protocol::MSG_DISCONNECT) {
+                    NotifyRemoteDisconnectOnce("Người dùng tại máy Client đã chủ động ngắt phiên điều khiển.");
+                    break;
+                }
                 DispatchControlMessage(hdr.type, rawData, hdr.size);
             }
         }
@@ -284,6 +309,11 @@ namespace DataReceiver {
     void SetDisconnectCallback(DisconnectCallback cb) {
         std::lock_guard<std::mutex> lock(g_cbMutex);
         g_onDisconnect = std::move(cb);
+    }
+
+    void SetRemoteDisconnectCallback(DisconnectCallback cb) {
+        std::lock_guard<std::mutex> lock(g_cbMutex);
+        g_onRemoteDisconnect = std::move(cb);
     }
 
     void Start(TcpClient* controlClient, TcpClient* audioClient) {

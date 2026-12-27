@@ -152,26 +152,68 @@ namespace {
     constexpr int MAX_DXGI_RETRIES = 3;
     constexpr int DXGI_RETRY_INTERVAL_MS = 5000;
 
-    void CleanupDxgi() {
+    HDESK g_savedThreadDesktop = nullptr;
+    HDESK g_ownedInputDesktop = nullptr;
+
+    void RestoreThreadDesktopIfAttached() {
+        if (g_ownedInputDesktop) {
+            if (g_savedThreadDesktop) {
+                SetThreadDesktop(g_savedThreadDesktop);
+            }
+            CloseDesktop(g_ownedInputDesktop);
+            g_ownedInputDesktop = nullptr;
+            g_savedThreadDesktop = nullptr;
+        }
+    }
+
+    void EnsureThreadOnInputDesktop() {
+        RestoreThreadDesktopIfAttached();
+
+        HDESK hCurDesk = GetThreadDesktop(GetCurrentThreadId()); // Không CloseDesktop handle trả về từ GetThreadDesktop
+        HDESK hInputDesk = OpenInputDesktop(0, FALSE, GENERIC_READ);
+        if (!hInputDesk) return;
+
+        wchar_t curName[256] = {};
+        wchar_t inName[256] = {};
+        DWORD lenCur = 0, lenIn = 0;
+        bool okCur = hCurDesk && GetUserObjectInformationW(hCurDesk, UOI_NAME, curName, sizeof(curName), &lenCur);
+        bool okIn = GetUserObjectInformationW(hInputDesk, UOI_NAME, inName, sizeof(inName), &lenIn);
+        if (okCur && okIn && _wcsicmp(curName, inName) == 0) {
+            CloseDesktop(hInputDesk);
+            return;
+        }
+
+        if (SetThreadDesktop(hInputDesk)) {
+            g_savedThreadDesktop = hCurDesk;
+            g_ownedInputDesktop = hInputDesk;
+        } else {
+            CloseDesktop(hInputDesk);
+        }
+    }
+
+    void CleanupDxgi(bool destroyDevice = false) {
         g_dxgiPrevPixels.clear();
         g_dxgiCurPixels.clear();
         g_dirtyRectsScratch.clear();
         g_moveRectsScratch.clear();
         if (g_stagingTexture) { g_stagingTexture->Release(); g_stagingTexture = nullptr; }
         if (g_dxgiDupl) { g_dxgiDupl->Release(); g_dxgiDupl = nullptr; }
-        if (g_d3dContext) { g_d3dContext->Release(); g_d3dContext = nullptr; }
-        if (g_d3dDevice) { g_d3dDevice->Release(); g_d3dDevice = nullptr; }
+        if (g_d3dContext) {
+            g_d3dContext->ClearState();
+            g_d3dContext->Flush();
+        }
+        if (destroyDevice) {
+            if (g_d3dContext) { g_d3dContext->Release(); g_d3dContext = nullptr; }
+            if (g_d3dDevice) { g_d3dDevice->Release(); g_d3dDevice = nullptr; }
+        }
     }
 
-    bool InitDxgi() {
-        CleanupDxgi();
-
-        // Gán thread vào Input Desktop hiện tại để đảm bảo quyền truy cập màn hình
-        HDESK hInputDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-        if (!hInputDesk) hInputDesk = OpenDesktopA("Default", 0, FALSE, GENERIC_ALL);
-        if (hInputDesk) {
-            SetThreadDesktop(hInputDesk);
-            CloseDesktop(hInputDesk);
+    bool EnsureD3D11Device() {
+        if (g_d3dDevice && g_d3dContext) {
+            if (g_d3dDevice->GetDeviceRemovedReason() == S_OK) {
+                return true;
+            }
+            CleanupDxgi(true);
         }
 
         D3D_FEATURE_LEVEL featureLevels[] = {
@@ -210,12 +252,27 @@ namespace {
                 &featLevel,
                 &g_d3dContext
             );
-            if (FAILED(hr)) return false;
+            if (FAILED(hr)) {
+                g_d3dDevice = nullptr;
+                g_d3dContext = nullptr;
+                return false;
+            }
         }
+        return true;
+    }
+
+    bool InitDxgi() {
+        CleanupDxgi(false);
+
+        // Gán thread vào Input Desktop hiện tại an toàn (tránh rò rỉ Desktop handle do CloseDesktop ERROR_BUSY)
+        EnsureThreadOnInputDesktop();
+
+        // Tái sử dụng D3D11 Device xuyên suốt vòng đời ứng dụng (tránh rò rỉ Thread handle trong driver GPU)
+        if (!EnsureD3D11Device()) return false;
 
         // 2. Lấy DXGI Output 1 (Màn hình chính)
         IDXGIDevice* dxgiDevice = nullptr;
-        hr = g_d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
+        HRESULT hr = g_d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
         if (FAILED(hr) || !dxgiDevice) {
             CleanupDxgi();
             return false;
@@ -257,7 +314,8 @@ namespace {
             char hrText[32] = {};
             std::snprintf(hrText, sizeof(hrText), "HRESULT=0x%08lX", static_cast<unsigned long>(hr));
             Diagnostics::LogEvent("dxgi_duplicate_output_failed", hrText);
-            CleanupDxgi();
+            bool deviceLost = (g_d3dDevice && g_d3dDevice->GetDeviceRemovedReason() != S_OK);
+            CleanupDxgi(deviceLost);
             return false;
         }
 
@@ -397,7 +455,10 @@ namespace {
             hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
             hr == (HRESULT)0x80070005L /* E_ACCESSDENIED */ || hr == (HRESULT)0x887A0026 || hr == (HRESULT)0x887A0027) {
             // Khi UAC xuất hiện, lock screen, Task Manager admin, hoặc thay đổi độ phân giải màn hình
-            CleanupDxgi();
+            bool deviceLost = (hr == DXGI_ERROR_DEVICE_REMOVED ||
+                               hr == DXGI_ERROR_DEVICE_RESET ||
+                               (g_d3dDevice && g_d3dDevice->GetDeviceRemovedReason() != S_OK));
+            CleanupDxgi(deviceLost);
             g_lastDxgiRetryTime = std::chrono::steady_clock::now();
             InitGdi();
             return CaptureGdiFrame(outBuffer, outX, outY, outWidth, outHeight, encodeJpeg);
@@ -457,6 +518,7 @@ namespace {
         // Không có dirty/move metadata nghĩa là desktop không đổi trong frame này.
         // Bỏ qua sớm để tránh copy, quét và nén lại toàn màn hình.
         if (!hasDirtyRects && !hasMoveRects && !g_forceFullFrame.load(std::memory_order_acquire)) {
+            desktopResource->Release();
             g_dxgiDupl->ReleaseFrame();
             return false;
         }
@@ -873,8 +935,9 @@ namespace ScreenCapture {
         g_refineBounds = { 0, 0, 0, 0 };
         g_dxgiRetryFailures = 0;
 
-        CleanupDxgi();
+        CleanupDxgi(false);
         CleanupGdi();
+        RestoreThreadDesktopIfAttached();
 
         if (g_jpegBuf) {
             tjFree(g_jpegBuf);
@@ -888,6 +951,11 @@ namespace ScreenCapture {
         }
 
         g_isInitialized = false;
+    }
+
+    void Shutdown() {
+        Cleanup();
+        CleanupDxgi(true);
     }
 
     const uint32_t* GetCurrentFramePixels(int& outWidth, int& outHeight) {

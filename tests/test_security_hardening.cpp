@@ -6,12 +6,14 @@
 #include <cstring>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include "../Shared/Network.h"
 #include "../Shared/Protocol.h"
 #include "../Shared/Crypto.h"
 #include "../Shared/ControlEnvelope.h"
 #include "../Shared/PathSanitizer.h"
 #include "../Shared/RFB/RfbDefines.h"
+#include "../Shared/RFB/RfbMessages.h"
 #include "../Client/System/SysMonitor.h"
 #include "../Client/Core/SessionManager.h"
 #include "../Client/Core/RfbServerSession.h"
@@ -281,6 +283,153 @@ static void TestHundredCycleStress() {
     std::cout << "  [PASS] 100/100 encrypted connect/disconnect cycles completed (handle delta=" << handleDelta << ").\n";
 }
 
+static bool DoPlainRfbHandshake(TcpClient& cli, int port) {
+    if (!cli.Connect("127.0.0.1", port)) return false;
+    DWORD to = 2000;
+    setsockopt(cli.GetConnectSocket(), SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+    char ver[13] = {};
+    if (!cli.ReceiveExact(ver, 12)) return false;
+    if (!cli.SendRaw(Rfb::VERSION_3_8_STRING, 12)) return false;
+    uint8_t numSec = 0;
+    if (!cli.ReceiveExact((char*)&numSec, 1) || numSec == 0) return false;
+    std::vector<uint8_t> secList(numSec);
+    if (!cli.ReceiveExact((char*)secList.data(), numSec)) return false;
+    uint8_t noneSec = (uint8_t)Rfb::SECURITY_NONE;
+    if (!cli.SendRaw((const char*)&noneSec, 1)) return false;
+    uint32_t secRes = 1;
+    if (!cli.ReceiveExact((char*)&secRes, 4) || ntohl(secRes) != 0) return false;
+    uint8_t sharedFlag = 1;
+    if (!cli.SendRaw((const char*)&sharedFlag, 1)) return false;
+    Rfb::RfbServerInitHeader sInit = {};
+    if (!cli.ReceiveExact((char*)&sInit, sizeof(sInit))) return false;
+    uint32_t nameLen = ntohl(sInit.nameLength);
+    if (nameLen > 0) {
+        std::vector<char> nameBuf(nameLen);
+        if (!cli.ReceiveExact(nameBuf.data(), (int)nameLen)) return false;
+    }
+    return true;
+}
+
+static void TestClientViewOnlyEnforcementAndReconnect() {
+    std::cout << "Running TestClientViewOnlyEnforcementAndReconnect (B.15)...\n";
+    constexpr int RFB_VO_PORT = 15908;
+
+    SessionManager::ResetRejectedInputCount();
+    SessionManager::SetAllowRemoteControl(false, "unit_test");
+    SEC_ASSERT(!SessionManager::IsAllowRemoteControl(), "View-Only must be active");
+
+    RfbServer::SetAllowPlainVnc(true);
+    RfbServer::SetAuthorizationValidator([](const std::string& ip) {
+        return ip == "127.0.0.1" || ip == "localhost";
+    });
+    SEC_ASSERT(RfbServer::Start(RFB_VO_PORT, "ViewOnlyTest"), "RFB View-Only server start failed");
+
+    // 1. Send raw PointerEvent (6B) + KeyEvent (8B) directly while View-Only
+    uint8_t ptrEvt[6] = { (uint8_t)Rfb::CLIENT_POINTER_EVENT, 0x01, 0x00, 0x64, 0x00, 0x64 };
+    uint8_t keyEvt[8] = { (uint8_t)Rfb::CLIENT_KEY_EVENT, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41 };
+
+    TcpClient cli1;
+    SEC_ASSERT(DoPlainRfbHandshake(cli1, RFB_VO_PORT), "First RFB handshake failed");
+    SEC_ASSERT(cli1.SendRaw((const char*)ptrEvt, sizeof(ptrEvt)), "Send PointerEvent #1 failed");
+    SEC_ASSERT(cli1.SendRaw((const char*)keyEvt, sizeof(keyEvt)), "Send KeyEvent #1 failed");
+
+    for (int i = 0; i < 50 && SessionManager::GetRejectedInputCount() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SEC_ASSERT(SessionManager::GetRejectedInputCount() == 2, "Client must reject both PointerEvent and KeyEvent in View-Only");
+    SEC_ASSERT(RfbServer::GetState() == Rfb::RFBSTATE_NORMAL, "RFB stream must stay aligned in RFBSTATE_NORMAL");
+
+    // Verify audit log contains INPUT_REJECTED_VIEW_ONLY
+    wchar_t exePath[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    auto auditPath = std::filesystem::path(exePath).parent_path() / L"Client_audit.log";
+    bool foundAudit = false;
+    {
+        std::ifstream ifs(auditPath);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.find("INPUT_REJECTED_VIEW_ONLY") != std::string::npos) {
+                foundAudit = true;
+                break;
+            }
+        }
+    }
+    SEC_ASSERT(foundAudit, "Client_audit.log must record INPUT_REJECTED_VIEW_ONLY");
+
+    // 2. Disconnect & revoke auth, then verify View-Only permission persists across reconnect
+    cli1.Close();
+    for (int i = 0; i < 100 && RfbServer::GetState() != Rfb::RFBSTATE_UNINITIALISED; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SessionManager::RevokeAuthorizedPeer();
+    SEC_ASSERT(!SessionManager::IsAllowRemoteControl(), "View-Only permission must persist after disconnect/revoke");
+
+    TcpClient cli2;
+    SEC_ASSERT(DoPlainRfbHandshake(cli2, RFB_VO_PORT), "Reconnect RFB handshake failed");
+    SEC_ASSERT(cli2.SendRaw((const char*)ptrEvt, sizeof(ptrEvt)), "Send PointerEvent #2 failed");
+    SEC_ASSERT(cli2.SendRaw((const char*)keyEvt, sizeof(keyEvt)), "Send KeyEvent #2 failed");
+    for (int i = 0; i < 50 && SessionManager::GetRejectedInputCount() < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SEC_ASSERT(SessionManager::GetRejectedInputCount() == 4, "View-Only must keep rejecting inputs after reconnect");
+
+    cli2.Close();
+    RfbServer::Stop();
+    RfbServer::SetAllowPlainVnc(false);
+    RfbServer::SetAuthorizationValidator(nullptr);
+    SessionManager::SetAllowRemoteControl(true, "unit_test_cleanup");
+    std::cout << "  [PASS] Client View-Only rejected 4/4 direct inputs, logged audit, and persisted across reconnect.\n";
+}
+
+static void TestEncryptedDisconnectPacket() {
+    std::cout << "Running TestEncryptedDisconnectPacket...\n";
+    SEC_ASSERT(Protocol::ValidatePacketSize(Protocol::MSG_DISCONNECT, 0), "MSG_DISCONNECT size 0 must be valid");
+    SEC_ASSERT(!Protocol::ValidatePacketSize(Protocol::MSG_DISCONNECT, 1), "MSG_DISCONNECT non-zero size must be invalid");
+
+    uint8_t key[Crypto::KEY_SIZE];
+    Crypto::GenerateRandomBytes(key, sizeof(key));
+
+    constexpr int CTRL_DISC_PORT = 15909;
+    TcpServer srv;
+    SEC_ASSERT(srv.Start(CTRL_DISC_PORT), "Disconnect test server start failed");
+
+    std::atomic<bool> sendOk(false);
+    std::thread serverThread([&]() {
+        if (!srv.AcceptConnection(3000)) return;
+        srv.SetSessionKey(key, ControlEnvelope::DIR_CTRL_C2M, ControlEnvelope::DIR_CTRL_M2C);
+        sendOk.store(srv.SendPacket(Protocol::MSG_DISCONNECT, nullptr, 0), std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        srv.CloseClient();
+    });
+
+    TcpClient cli;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    SEC_ASSERT(cli.Connect("127.0.0.1", CTRL_DISC_PORT), "Disconnect test client connect failed");
+    cli.SetSessionKey(key, ControlEnvelope::DIR_CTRL_M2C, ControlEnvelope::DIR_CTRL_C2M);
+
+    Protocol::PacketHeader outerHdr = {};
+    SEC_ASSERT(cli.ReceiveExact(reinterpret_cast<char*>(&outerHdr), sizeof(outerHdr)), "Receive outer header failed");
+    SEC_ASSERT(outerHdr.type == Protocol::MSG_ENCRYPTED_CONTROL, "MSG_DISCONNECT must be wrapped in MSG_ENCRYPTED_CONTROL");
+    SEC_ASSERT(Protocol::ValidatePacketSize(outerHdr.type, outerHdr.size), "Outer encrypted header size invalid");
+
+    std::vector<uint8_t> cipher(outerHdr.size);
+    SEC_ASSERT(cli.ReceiveExact(reinterpret_cast<char*>(cipher.data()), static_cast<int>(cipher.size())), "Receive ciphertext failed");
+
+    Protocol::PacketHeader innerHdr = {};
+    std::vector<uint8_t> plainPayload;
+    SEC_ASSERT(cli.UnwrapReceivedEncrypted(cipher.data(), cipher.size(), innerHdr, plainPayload), "Unwrap MSG_DISCONNECT failed");
+    SEC_ASSERT(innerHdr.type == Protocol::MSG_DISCONNECT, "Inner message type must be MSG_DISCONNECT");
+    SEC_ASSERT(innerHdr.size == 0, "Inner MSG_DISCONNECT payload size must be 0");
+    SEC_ASSERT(plainPayload.empty(), "Inner MSG_DISCONNECT payload must be empty");
+    SEC_ASSERT(cli.HasSessionKey(), "Session key active check must block plaintext downgrade");
+
+    serverThread.join();
+    SEC_ASSERT(sendOk.load(std::memory_order_acquire), "Server SendPacket(MSG_DISCONNECT) failed");
+    cli.Close();
+    srv.Close();
+    std::cout << "  [PASS] Encrypted MSG_DISCONNECT framing, unwrap, and plaintext downgrade guard verified.\n";
+}
+
 int main() {
     std::cout << "============================================================\n";
     std::cout << "  LANREMOTE - SECURITY HARDENING & STRESS TEST SUITE\n";
@@ -293,9 +442,11 @@ int main() {
     TestSysMonitorProtection();
     TestPathSanitizerEdgeCases();
     TestHundredCycleStress();
+    TestClientViewOnlyEnforcementAndReconnect();
+    TestEncryptedDisconnectPacket();
     Network::Cleanup();
     std::cout << "============================================================\n";
-    std::cout << "  ALL SECURITY HARDENING TESTS PASSED (7/7)\n";
+    std::cout << "  ALL SECURITY HARDENING TESTS PASSED (9/9)\n";
     std::cout << "============================================================\n";
     return 0;
 }

@@ -391,6 +391,11 @@ namespace {
                         int32_t hostEnc = (int32_t)ntohl((uint32_t)enc);
                         if (hostEnc == Rfb::ENCODING_TIGHT) {
                             clientSupportsTight = true;
+                            break;
+                        }
+                        if (hostEnc == Rfb::ENCODING_RAW) {
+                            clientSupportsTight = false;
+                            break;
                         }
                     }
                     g_useTightJpeg.store(clientSupportsTight, std::memory_order_release);
@@ -432,6 +437,10 @@ namespace {
                         break;
                     }
                     keysym = ntohl(keysym);
+                    if (!SessionManager::IsAllowRemoteControl()) {
+                        SessionManager::RecordRejectedInput("key_event");
+                        break;
+                    }
                     WPARAM vk = KeySymToWinVk(keysym);
                     if (vk != 0) {
                         InputInjector::InjectKeyboard({ (uint32_t)vk, downFlag });
@@ -446,6 +455,10 @@ namespace {
                         !g_server.ReceiveExact((char*)&x, 2) ||
                         !g_server.ReceiveExact((char*)&y, 2)) {
                         streamOk = false;
+                        break;
+                    }
+                    if (!SessionManager::IsAllowRemoteControl()) {
+                        SessionManager::RecordRejectedInput("pointer_event");
                         break;
                     }
                     ProcessPointerEvent(btnMask, (int16_t)ntohs(x), (int16_t)ntohs(y));
@@ -732,6 +745,10 @@ namespace RfbServer {
         g_server.CloseClient();
     }
 
+    bool IsClientConnected() {
+        return g_isClientConnected.load(std::memory_order_acquire);
+    }
+
     bool Start(int port, const std::string& serverName) {
         if (g_isRunning) return true;
 
@@ -763,6 +780,7 @@ namespace RfbServer {
         if (g_receiveThread.joinable()) g_receiveThread.join();
         if (g_transmitThread.joinable()) g_transmitThread.join();
         if (g_sendThread.joinable()) g_sendThread.join();
+        ScreenCapture::Shutdown();
         ClearSendQueue();
     }
 

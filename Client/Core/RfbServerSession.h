@@ -31,6 +31,11 @@ namespace RfbServer {
     void DisconnectClient();
 
     /**
+     * @brief Trả về true nếu hiện đang có client RFB (cổng 5900) kết nối.
+     */
+    bool IsClientConnected();
+
+    /**
      * @brief Starts the RFB 3.8 / VNC Server listening on the specified port (default 5900).
      * @param port TCP Port to listen on (default: 5900).
      * @param serverName Desktop name advertised in ServerInit message.

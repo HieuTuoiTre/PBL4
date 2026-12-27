@@ -2,7 +2,7 @@
 chcp 65001
 set STATIC_FLAGS=
 if "%1"=="release" (
-    set STATIC_FLAGS=-static -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic
+    set STATIC_FLAGS=-static -static-libgcc -static-libstdc++
     echo [RELEASE] Lien ket tinh runtime C/C++ va thu vien ben thu ba ^(chi dung DLL he thong Windows^)...
 )
 

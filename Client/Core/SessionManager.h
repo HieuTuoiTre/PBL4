@@ -48,6 +48,11 @@ namespace SessionManager {
     bool IsAllowClipboard();
     void SetAllowPlainVncCompat(bool enable);
     bool IsAllowPlainVncCompat();
+    void SetAllowRemoteControl(bool enable, const std::string& source = "client");
+    bool IsAllowRemoteControl();
+    void RecordRejectedInput(const std::string& kind);
+    uint64_t GetRejectedInputCount();
+    void ResetRejectedInputCount();
 
     // Nhật ký kiểm toán phiên điều khiển (Client_audit.log)
     void LogAuditEvent(const std::string& eventType, const std::string& detail);

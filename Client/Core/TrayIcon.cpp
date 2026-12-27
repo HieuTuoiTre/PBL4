@@ -1,3 +1,4 @@
+#include "RfbServerSession.h"
 #include "TrayIcon.h"
 #include "../../Shared/AppIcon.h"
 #include "../../Shared/ClipboardManager.h"
@@ -17,6 +18,8 @@ namespace{
     constexpr UINT ID_TRAY_TOGGLE_AUDIO = 1007;
     constexpr UINT ID_TRAY_TOGGLE_CLIPBOARD = 1008;
     constexpr UINT ID_TRAY_TOGGLE_VNC_COMPAT = 1009;
+    constexpr UINT ID_TRAY_TOGGLE_CONTROL = 1010;
+    constexpr int ID_HOTKEY_TOGGLE_CONTROL = 1;
 
     constexpr UINT TRAY_ICON_ID = 1;
 
@@ -93,6 +96,7 @@ namespace TrayIcon {
         }
 
         ClipboardManager::Initialize(g_hWnd);
+        RegisterHotKey(g_hWnd, ID_HOTKEY_TOGGLE_CONTROL, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
 
         g_isInitialized = true;
         return true;
@@ -140,19 +144,22 @@ namespace {
         InsertMenuW(hMenu, 0, MF_BYPOSITION | MF_GRAYED | MF_STRING, ID_TRAY_PIN_INFO, pinTitle.c_str());
         InsertMenuW(hMenu, 1, MF_BYPOSITION | MF_STRING, ID_TRAY_COPY_PIN, L"Sao chép mã PIN");
         InsertMenuW(hMenu, 2, MF_BYPOSITION | MF_STRING, ID_TRAY_NEW_PIN, L"Đổi mã PIN mới");
-        UINT discFlags = MF_BYPOSITION | MF_STRING | (SessionManager::IsConnected() ? MF_ENABLED : MF_GRAYED);
+        bool hasActiveSession = SessionManager::IsConnected() || RfbServer::IsClientConnected();
+        UINT discFlags = MF_BYPOSITION | MF_STRING | (hasActiveSession ? MF_ENABLED : MF_GRAYED);
         InsertMenuW(hMenu, 3, discFlags, ID_TRAY_DISCONNECT, L"Ngắt phiên điều khiển hiện tại");
         InsertMenuW(hMenu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
         InsertMenuW(hMenu, 5, MF_BYPOSITION | MF_STRING | (SessionManager::IsRequireUserConsent() ? MF_CHECKED : MF_UNCHECKED),
                     ID_TRAY_TOGGLE_CONSENT, L"Yêu cầu xác nhận khi kết nối");
-        InsertMenuW(hMenu, 6, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowAudio() ? MF_CHECKED : MF_UNCHECKED),
+        InsertMenuW(hMenu, 6, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowRemoteControl() ? MF_CHECKED : MF_UNCHECKED),
+                    ID_TRAY_TOGGLE_CONTROL, L"Cho phép điều khiển chuột/bàn phím (Ctrl+Shift+F12)");
+        InsertMenuW(hMenu, 7, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowAudio() ? MF_CHECKED : MF_UNCHECKED),
                     ID_TRAY_TOGGLE_AUDIO, L"Cho phép truyền âm thanh");
-        InsertMenuW(hMenu, 7, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowClipboard() ? MF_CHECKED : MF_UNCHECKED),
+        InsertMenuW(hMenu, 8, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowClipboard() ? MF_CHECKED : MF_UNCHECKED),
                     ID_TRAY_TOGGLE_CLIPBOARD, L"Cho phép đồng bộ Clipboard");
-        InsertMenuW(hMenu, 8, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowPlainVncCompat() ? MF_CHECKED : MF_UNCHECKED),
+        InsertMenuW(hMenu, 9, MF_BYPOSITION | MF_STRING | (SessionManager::IsAllowPlainVncCompat() ? MF_CHECKED : MF_UNCHECKED),
                     ID_TRAY_TOGGLE_VNC_COMPAT, L"Cho phép VNC tương thích (không mã hóa)");
-        InsertMenuW(hMenu, 9, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
-        InsertMenuW(hMenu, 10, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Thoát");
+        InsertMenuW(hMenu, 10, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
+        InsertMenuW(hMenu, 11, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Thoát");
 
         // 3. Lấy vị trí hiện tại của con trỏ chuột trên màn hình
         POINT pt;
@@ -182,6 +189,21 @@ namespace {
 }
 
 namespace {
+
+    void ToggleRemoteControlFromUi(const std::string& source) {
+        bool nextAllow = !SessionManager::IsAllowRemoteControl();
+        SessionManager::SetAllowRemoteControl(nextAllow, source);
+        if (!g_isInitialized || !g_hWnd) return;
+
+        g_nid.uFlags |= NIF_INFO;
+        wcscpy_s(g_nid.szInfoTitle, L"Remote Desktop Client - Quyền điều khiển");
+        wcscpy_s(g_nid.szInfo, nextAllow
+                                   ? L"Đã BẬT cho phép điều khiển chuột/bàn phím."
+                                   : L"Đã BẬT chế độ View-Only (chặn điều khiển từ xa).");
+        g_nid.hBalloonIcon = LoadAppIcon(GetModuleHandleW(NULL), false);
+        g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    }
 
     LRESULT CALLBACK TrayWindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         // Tự động phục hồi Tray Icon nếu Explorer.exe bị restart hoặc crash
@@ -216,6 +238,8 @@ namespace {
                 SessionManager::DisconnectCurrentSession("tray_menu_disconnect");
             } else if (cmd == ID_TRAY_TOGGLE_CONSENT) {
                 SessionManager::SetRequireUserConsent(!SessionManager::IsRequireUserConsent());
+            } else if (cmd == ID_TRAY_TOGGLE_CONTROL) {
+                ToggleRemoteControlFromUi("tray_menu");
             } else if (cmd == ID_TRAY_TOGGLE_AUDIO) {
                 SessionManager::SetAllowAudio(!SessionManager::IsAllowAudio());
             } else if (cmd == ID_TRAY_TOGGLE_CLIPBOARD) {
@@ -224,6 +248,13 @@ namespace {
                 SessionManager::SetAllowPlainVncCompat(!SessionManager::IsAllowPlainVncCompat());
             }
             break;
+        }
+
+        case WM_HOTKEY: {
+            if ((int)wParam == ID_HOTKEY_TOGGLE_CONTROL) {
+                ToggleRemoteControlFromUi("hotkey_ctrl_shift_f12");
+            }
+            return 0;
         }
 
         case WM_CLIPBOARDUPDATE: {
@@ -255,8 +286,9 @@ namespace TrayIcon {
     void Cleanup() {
         if (!g_isInitialized) return;
 
-        // 1. Hủy lắng nghe sự kiện clipboard
+        // 1. Hủy hotkey toàn cục và lắng nghe sự kiện clipboard
         if (g_hWnd) {
+            UnregisterHotKey(g_hWnd, ID_HOTKEY_TOGGLE_CONTROL);
             ClipboardManager::Cleanup(g_hWnd);
         }
 

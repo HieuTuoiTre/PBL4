@@ -6,6 +6,8 @@ static const wchar_t* OVERLAY_CLASS_NAME = L"ClientStatusOverlayClass";
 static const wchar_t* ALERT_CLASS_NAME = L"ConnectionAlertPopupClass";
 static std::wstring g_alertMessage = L"";
 static std::mutex g_alertMutex;
+static std::atomic<HWND> g_activeAlertHwnd(nullptr);
+#define WM_ALERT_REFRESH (WM_USER + 2)
 
 StatusOverlay::StatusOverlay() 
     : m_hwnd(nullptr), m_hInstance(nullptr), 
@@ -187,6 +189,10 @@ void StatusOverlay::OnPaint(HWND hwnd) {
         dotColor = RGB(235, 75, 75);                // Red
         statusText = L"Manager: Controlling";
         break;
+    case OverlayState::ConnectedViewOnly:
+        dotColor = RGB(245, 158, 11);               // Amber
+        statusText = L"Manager: View-Only";
+        break;
     }
 
     // 1. Draw Status Indicator Dot
@@ -242,12 +248,18 @@ void StatusOverlay::OnPaint(HWND hwnd) {
 void ConnectionAlert::Show(HINSTANCE hInstance, const std::wstring& message) {
     if (!hInstance) hInstance = GetModuleHandleW(NULL);
 
-    std::thread([hInstance, message]() {
-        {
-            std::lock_guard<std::mutex> lock(g_alertMutex);
-            g_alertMessage = message;
-        }
+    {
+        std::lock_guard<std::mutex> lock(g_alertMutex);
+        g_alertMessage = message;
+    }
 
+    HWND existing = g_activeAlertHwnd.load(std::memory_order_acquire);
+    if (existing && IsWindow(existing)) {
+        PostMessageW(existing, WM_ALERT_REFRESH, 0, 0);
+        return;
+    }
+
+    std::thread([hInstance]() {
         WNDCLASSEXW wc = { 0 };
         wc.cbSize = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc = ConnectionAlert::WndProc;
@@ -274,6 +286,7 @@ void ConnectionAlert::Show(HINSTANCE hInstance, const std::wstring& message) {
         );
 
         if (hwnd) {
+            g_activeAlertHwnd.store(hwnd, std::memory_order_release);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             UpdateWindow(hwnd);
             // Automatically close after 5 seconds (5000 ms)
@@ -307,9 +320,17 @@ LRESULT CALLBACK ConnectionAlert::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         break;
 
-    case WM_DESTROY:
+    case WM_ALERT_REFRESH:
+        SetTimer(hwnd, TIMER_DISMISS, 5000, nullptr);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+
+    case WM_DESTROY: {
+        HWND expected = hwnd;
+        g_activeAlertHwnd.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         PostQuitMessage(0);
         return 0;
+    }
 
     default:
         return DefWindowProcW(hwnd, msg, wParam, lParam);

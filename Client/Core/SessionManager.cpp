@@ -69,6 +69,10 @@ namespace {
     std::atomic<bool> g_allowAudio(true);
     std::atomic<bool> g_allowClipboard(true);
     std::atomic<bool> g_allowPlainVncCompat(false);
+    std::atomic<bool> g_allowRemoteControl(true);
+    std::atomic<uint64_t> g_rejectedInputTotal(0);
+    std::atomic<uint64_t> g_lastRejectAuditTick(0);
+    std::atomic<uint64_t> g_suppressedRejectCount(0);
     std::mutex g_auditMutex;
 
     std::string g_currentSessionId = "";
@@ -565,6 +569,10 @@ namespace {
             }
 
             case Protocol::MSG_SPECIAL_ACTION: {
+                if (!SessionManager::IsAllowRemoteControl()) {
+                    SessionManager::RecordRejectedInput("special_action");
+                    break;
+                }
                 if (payload && size >= sizeof(Protocol::SpecialActionPayload)) {
                     Protocol::SpecialActionPayload act;
                     memcpy(&act, payload, sizeof(act));
@@ -889,7 +897,9 @@ namespace SessionManager {
 
             // 2. Kích hoạt và hiện Overlay trạng thái ở góc phải trên màn hình
             g_overlay.SetVisible(true);
-            g_overlay.SetState(OverlayState::ConnectedViewing);
+            g_overlay.SetState(SessionManager::IsAllowRemoteControl()
+                                   ? OverlayState::ConnectedViewing
+                                   : OverlayState::ConnectedViewOnly);
 
             // 3. Khởi tạo cửa sổ chat cho máy khách
             ClientChatWindow::Initialize(&g_controlServer);
@@ -907,9 +917,11 @@ namespace SessionManager {
 
             // Giám sát trạng thái kết nối
             while (g_isConnected && g_isRunning) {
-                // Tự động chuyển từ "Controlling" về "Monitoring" nếu quản lý ngưng thao tác > 1.5 giây
+                // Tự động chuyển từ "Controlling" về "Monitoring" (hoặc "View-Only" nếu bị khóa) nếu quản lý ngưng thao tác > 1.5 giây
                 if (g_lastInputTimeMs > 0 && (GetTickCount64() - g_lastInputTimeMs > 1500)) {
-                    g_overlay.SetState(OverlayState::ConnectedViewing);
+                    g_overlay.SetState(SessionManager::IsAllowRemoteControl()
+                                           ? OverlayState::ConnectedViewing
+                                           : OverlayState::ConnectedViewOnly);
                     g_lastInputTimeMs = 0;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -984,6 +996,11 @@ namespace SessionManager {
         g_isConnected = false;
         g_fileTransferCancel = true;
         SessionManager::RevokeAuthorizedPeer();
+        bool sentDisconnect = g_controlServer.SendPacket(Protocol::MSG_DISCONNECT, nullptr, 0);
+        if (sentDisconnect) {
+            // Chờ ngắn để gói MSG_DISCONNECT tới Manager trước khi đóng socket RFB/Control
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         RfbServer::DisconnectClient();
         g_controlServer.CloseClient();
         g_audioServer.CloseClient();
@@ -1080,8 +1097,59 @@ namespace SessionManager {
     bool IsAllowAudio() { return g_allowAudio.load(std::memory_order_acquire); }
     void SetAllowClipboard(bool enable) { g_allowClipboard.store(enable, std::memory_order_release); }
     bool IsAllowClipboard() { return g_allowClipboard.load(std::memory_order_acquire); }
-    void SetAllowPlainVncCompat(bool enable) { g_allowPlainVncCompat.store(enable, std::memory_order_release); }
+    void SetAllowPlainVncCompat(bool enable) {
+        g_allowPlainVncCompat.store(enable, std::memory_order_release);
+        if (!enable && !g_isConnected.load(std::memory_order_acquire) && RfbServer::IsClientConnected()) {
+            LogAuditEvent("SESSION_USER_DISCONNECT", "plain_vnc_compat_disabled");
+            RfbServer::DisconnectClient();
+        }
+    }
     bool IsAllowPlainVncCompat() { return g_allowPlainVncCompat.load(std::memory_order_acquire); }
+
+    void SetAllowRemoteControl(bool enable, const std::string& source) {
+        g_allowRemoteControl.store(enable, std::memory_order_release);
+        if (!enable) {
+            InputInjector::ReleaseAllModifiers();
+        }
+        LogAuditEvent("CONTROL_PERMISSION_CHANGED",
+                      std::string("allow=") + (enable ? "1" : "0") + " source=" + source);
+        if (g_isConnected.load(std::memory_order_acquire)) {
+            g_overlay.SetState(enable ? OverlayState::ConnectedViewing : OverlayState::ConnectedViewOnly);
+        }
+    }
+
+    bool IsAllowRemoteControl() {
+        return g_allowRemoteControl.load(std::memory_order_acquire);
+    }
+
+    void RecordRejectedInput(const std::string& kind) {
+        uint64_t total = g_rejectedInputTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+        uint64_t now = GetTickCount64();
+        uint64_t last = g_lastRejectAuditTick.load(std::memory_order_acquire);
+        if (last == 0 || (now - last) >= 1000) {
+            if (g_lastRejectAuditTick.compare_exchange_strong(last, now, std::memory_order_acq_rel)) {
+                uint64_t suppressed = g_suppressedRejectCount.exchange(0, std::memory_order_acq_rel);
+                std::string sessId = GetCurrentSessionId();
+                LogAuditEvent("INPUT_REJECTED_VIEW_ONLY",
+                              "kind=" + kind +
+                              " suppressed=" + std::to_string(suppressed) +
+                              " total=" + std::to_string(total) +
+                              " session=" + (sessId.empty() ? "none" : sessId));
+                return;
+            }
+        }
+        g_suppressedRejectCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t GetRejectedInputCount() {
+        return g_rejectedInputTotal.load(std::memory_order_acquire);
+    }
+
+    void ResetRejectedInputCount() {
+        g_rejectedInputTotal.store(0, std::memory_order_release);
+        g_lastRejectAuditTick.store(0, std::memory_order_release);
+        g_suppressedRejectCount.store(0, std::memory_order_release);
+    }
 
     void LogAuditEvent(const std::string& eventType, const std::string& detail) {
         std::lock_guard<std::mutex> lock(g_auditMutex);
