@@ -14,7 +14,7 @@ windres -I Shared Shared\app.rc -O coff -o app_res.o
 if errorlevel 1 exit /b 1
 
 echo Dang bien dich Manager...
-g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 Manager\Core\*.cpp Manager\FileTransfer\*.cpp Manager\Media\*.cpp Manager\UI\*.cpp Shared\*.cpp app_res.o -o Manager.exe -O2 %STATIC_FLAGS% -luser32 -lgdi32 -lws2_32 -lpsapi -lole32 -lgdiplus %JPEG_LINK% -lwinmm -lcomctl32 -liphlpapi -lshell32 -lcomdlg32 -lbcrypt -mwindows -DUNICODE -D_UNICODE
+g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 Manager\Core\*.cpp Manager\FileTransfer\*.cpp Manager\Media\*.cpp Manager\UI\*.cpp Shared\*.cpp app_res.o -o Manager.exe -O2 %STATIC_FLAGS% -luser32 -lgdi32 -lws2_32 -lpsapi -lole32 -lgdiplus %JPEG_LINK% -lz -lwinmm -lcomctl32 -liphlpapi -lshell32 -lcomdlg32 -lbcrypt -mwindows -DUNICODE -D_UNICODE
 if errorlevel 1 (
     if exist app_res.o del /q app_res.o
     exit /b 1
@@ -40,7 +40,7 @@ if "%1"=="test" (
     )
 
     echo Dang bien dich bo kiem thu M4...
-    g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests\test_remote_features.cpp Client\System\InputInjector.cpp Client\Media\ScreenCapture.cpp Client\Core\Diagnostics.cpp Shared\CRC32.cpp Shared\Utils.cpp -o tests\test_remote_features.exe -O2 -luser32 -lgdi32 -ld3d11 -ldxgi -lturbojpeg -DUNICODE -D_UNICODE
+    g++ -std=c++17 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests\test_remote_features.cpp Client\System\InputInjector.cpp Client\Media\ScreenCapture.cpp Client\Core\Diagnostics.cpp Shared\CRC32.cpp Shared\Utils.cpp -o tests\test_remote_features.exe -O2 -luser32 -lgdi32 -ld3d11 -ldxgi -lturbojpeg -lz -DUNICODE -D_UNICODE
     if errorlevel 1 (
         echo [ERROR] Bien dich test_remote_features that bai!
         exit /b 1

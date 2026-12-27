@@ -1,5 +1,6 @@
 #include "RfbClientSession.h"
 #include "../UI/RemoteWindow.h"
+#include "../../Shared/RFB/RfbTightDecoder.h"
 
 #include <iostream>
 #include <thread>
@@ -136,12 +137,30 @@ namespace {
     // TigerVNC CConnection State Machine (§7 RFC 6143)
     std::atomic<Rfb::RfbState> g_state(Rfb::RFBSTATE_UNINITIALISED);
 
-    // Chế độ tương thích (Raw Encoding) cho TightVNC / UltraVNC
+    // Chế độ tương thích VNC (Tight JPEG/zlib + Raw fallback) cho TightVNC / TigerVNC / UltraVNC
     std::atomic<bool> g_compatibilityMode(false);
     std::mutex g_mediaKeyMutex;
     uint8_t g_rfbKey[Crypto::KEY_SIZE] = {0};
     uint8_t g_mediaToken[Crypto::KEY_SIZE] = {0};
     bool g_hasMediaKey = false;
+
+    bool ReadCompactLength(TcpClient& client, uint32_t& outLen) {
+        uint8_t b1 = 0;
+        if (!client.ReceiveExact(reinterpret_cast<char*>(&b1), 1)) return false;
+        uint32_t len = b1 & 0x7Fu;
+        if (b1 & 0x80u) {
+            uint8_t b2 = 0;
+            if (!client.ReceiveExact(reinterpret_cast<char*>(&b2), 1)) return false;
+            len |= static_cast<uint32_t>(b2 & 0x7Fu) << 7;
+            if (b2 & 0x80u) {
+                uint8_t b3 = 0;
+                if (!client.ReceiveExact(reinterpret_cast<char*>(&b3), 1)) return false;
+                len |= static_cast<uint32_t>(b3) << 14;
+            }
+        }
+        outLen = len;
+        return true;
+    }
 
     void SetState(Rfb::RfbState newState) {
         g_state.store(newState, std::memory_order_release);
@@ -351,19 +370,33 @@ namespace {
             g_serverDesktopName = nameBuf.data();
         }
 
-        // 7. Gửi SetEncodings
-        std::vector<int32_t> encodings;
-        if (g_compatibilityMode.load(std::memory_order_acquire)) {
-            // Chế độ tương thích tuyệt đối cho TightVNC, UltraVNC, RealVNC (Raw + DesktopSize)
-            encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
-            encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
-        } else {
-            // Chế độ hiệu năng cao TurboJPEG cho PBL4 Client và TigerVNC (Q65 tiết kiệm băng thông)
-            encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_TIGHT));
-            encodings.push_back((int32_t)htonl((uint32_t)(Rfb::ENCODING_JPEG_QUALITY_0 + 6)));
-            encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
-            encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
+        // 6b. Gửi SetPixelFormat chuẩn 32bpp BGRX (depth 24) để đảm bảo Tight TPIXEL = 3 byte RGB và Raw = 4 byte BGRX
+        Rfb::RfbSetPixelFormatMsg pfMsg = {};
+        pfMsg.messageType = Rfb::CLIENT_SET_PIXEL_FORMAT;
+        pfMsg.format.bitsPerPixel = 32;
+        pfMsg.format.depth = 24;
+        pfMsg.format.bigEndianFlag = 0;
+        pfMsg.format.trueColorFlag = 1;
+        pfMsg.format.redMax = htons(255);
+        pfMsg.format.greenMax = htons(255);
+        pfMsg.format.blueMax = htons(255);
+        pfMsg.format.redShift = 16;
+        pfMsg.format.greenShift = 8;
+        pfMsg.format.blueShift = 0;
+
+        if (!g_client.SendRaw(reinterpret_cast<const char*>(&pfMsg), static_cast<int>(sizeof(pfMsg)))) {
+            outError = "Lỗi gửi SetPixelFormat!";
+            SetState(Rfb::RFBSTATE_UNINITIALISED);
+            return false;
         }
+
+        // 7. Gửi SetEncodings (Tight JPEG + zlib + Raw fallback + DesktopSize cho cả chế độ thường và tương thích)
+        std::vector<int32_t> encodings;
+        encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_TIGHT));
+        encodings.push_back((int32_t)htonl((uint32_t)(Rfb::ENCODING_JPEG_QUALITY_0 + 6)));
+        encodings.push_back((int32_t)htonl((uint32_t)(Rfb::ENCODING_COMPRESS_LEVEL_0 + 2)));
+        encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_RAW));
+        encodings.push_back((int32_t)htonl((uint32_t)Rfb::ENCODING_DESKTOP_SIZE));
 
         uint16_t numEnc = (uint16_t)encodings.size();
         Rfb::RfbSetEncodingsHeader encHdr;
@@ -403,6 +436,9 @@ namespace {
             }
         } disconnectGuard;
 
+        Rfb::TightDecoder tightDecoder;
+        std::vector<uint8_t> tightCompBuf;
+        std::vector<uint8_t> tightUncompBuf;
         std::vector<char> jpegBuf;
         jpegBuf.reserve(512 * 1024);
 
@@ -446,43 +482,30 @@ namespace {
                             g_serverWidth = (int)rw;
                             g_serverHeight = (int)rh;
                         } else if (enc == Rfb::ENCODING_TIGHT) {
-                            // Đọc 1 byte Compression Control
+                            // Đọc 1 byte Compression Control và áp dụng reset mask (bits 0..3) TRƯỚC khi xử lý sub-encoding
                             uint8_t compCtrl = 0;
                             if (!g_client.ReceiveExact((char*)&compCtrl, 1)) return;
+                            if (!tightDecoder.ApplyResetMask(compCtrl)) return;
 
-                            if (compCtrl == 0x80) {
-                                // Tight Solid Fill Rectangle (RFC 6143 / Tight spec: 3 bytes RGB)
+                            if (rw == 0 || rh == 0 || (uint32_t)rx + rw > 16384 || (uint32_t)ry + rh > 16384 ||
+                                (uint64_t)rw * rh * 4 > 64ULL * 1024 * 1024) {
+                                return;
+                            }
+
+                            const uint8_t subEnc = compCtrl & 0xF0u;
+                            if (subEnc == 0x80u) {
+                                // Tight Solid Fill Rectangle (3 bytes RGB)
                                 uint8_t rgb[3] = {0};
                                 if (!g_client.ReceiveExact((char*)rgb, 3)) return;
-                                if (rw == 0 || rh == 0 || (uint32_t)rx + rw > 16384 || (uint32_t)ry + rh > 16384 ||
-                                    (uint64_t)rw * rh * 4 > 64ULL * 1024 * 1024) {
-                                    return;
-                                }
-                                uint32_t color = 0xFF000000 | ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
                                 PendingRect rect;
                                 rect.kind = PendingRect::Kind::Solid;
                                 rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
-                                rect.solidColor = color;
+                                rect.solidColor = Rfb::TightDecoder::RgbToBgra32(rgb[0], rgb[1], rgb[2]);
                                 update.rects.push_back(std::move(rect));
-                            } else if ((compCtrl & 0xF0) == 0x90) {
-                                // Tight JPEG (compCtrl 0x90)
+                            } else if (subEnc == 0x90u) {
+                                // Tight JPEG
                                 uint32_t jpegLen = 0;
-                                uint8_t b1 = 0;
-                                if (!g_client.ReceiveExact((char*)&b1, 1)) return;
-                                jpegLen = b1 & 0x7F;
-
-                                if (b1 & 0x80) {
-                                    uint8_t b2 = 0;
-                                    if (!g_client.ReceiveExact((char*)&b2, 1)) return;
-                                    jpegLen |= (uint32_t)(b2 & 0x7F) << 7;
-
-                                    if (b2 & 0x80) {
-                                        uint8_t b3 = 0;
-                                        if (!g_client.ReceiveExact((char*)&b3, 1)) return;
-                                        jpegLen |= (uint32_t)b3 << 14;
-                                    }
-                                }
-
+                                if (!ReadCompactLength(g_client, jpegLen)) return;
                                 if (jpegLen > 0 && jpegLen <= 32 * 1024 * 1024) {
                                     jpegBuf.resize(jpegLen);
                                     if (!g_client.ReceiveExact(jpegBuf.data(), (int)jpegLen)) return;
@@ -492,9 +515,78 @@ namespace {
                                     rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
                                     rect.data.assign(jpegBuf.begin(), jpegBuf.begin() + jpegLen);
                                     update.rects.push_back(std::move(rect));
+                                } else {
+                                    return;
                                 }
+                            } else if ((compCtrl & 0x80u) == 0) {
+                                // Tight BasicCompression (Copy / Palette / Gradient + 4 persistent zlib streams)
+                                const int streamId = (compCtrl >> 4) & 0x03;
+                                uint8_t filterId = Rfb::TIGHT_FILTER_COPY;
+                                if (compCtrl & 0x40u) {
+                                    if (!g_client.ReceiveExact((char*)&filterId, 1)) return;
+                                }
+
+                                size_t uncompressedBytes = 0;
+                                int numColors = 0;
+                                uint32_t palette[256] = {};
+
+                                if (filterId == Rfb::TIGHT_FILTER_COPY || filterId == Rfb::TIGHT_FILTER_GRADIENT) {
+                                    uncompressedBytes = static_cast<size_t>(rw) * rh * 3;
+                                } else if (filterId == Rfb::TIGHT_FILTER_PALETTE) {
+                                    uint8_t palMinus1 = 0;
+                                    if (!g_client.ReceiveExact((char*)&palMinus1, 1)) return;
+                                    numColors = static_cast<int>(palMinus1) + 1;
+                                    uint8_t palRgb[256 * 3] = {};
+                                    if (!g_client.ReceiveExact((char*)palRgb, numColors * 3)) return;
+                                    for (int c = 0; c < numColors; ++c) {
+                                        palette[c] = Rfb::TightDecoder::RgbToBgra32(
+                                            palRgb[c * 3], palRgb[c * 3 + 1], palRgb[c * 3 + 2]);
+                                    }
+                                    uncompressedBytes = (numColors <= 2)
+                                        ? (static_cast<size_t>((rw + 7) / 8) * rh)
+                                        : (static_cast<size_t>(rw) * rh);
+                                } else {
+                                    return;
+                                }
+
+                                tightUncompBuf.resize(uncompressedBytes);
+                                if (uncompressedBytes < Rfb::TIGHT_MIN_TO_COMPRESS) {
+                                    if (!g_client.ReceiveExact((char*)tightUncompBuf.data(), static_cast<int>(uncompressedBytes))) {
+                                        return;
+                                    }
+                                } else {
+                                    uint32_t compLen = 0;
+                                    if (!ReadCompactLength(g_client, compLen)) return;
+                                    if (compLen == 0 || compLen > 32 * 1024 * 1024) return;
+                                    tightCompBuf.resize(compLen);
+                                    if (!g_client.ReceiveExact((char*)tightCompBuf.data(), static_cast<int>(compLen))) {
+                                        return;
+                                    }
+                                    if (!tightDecoder.InflateStream(streamId, tightCompBuf.data(), compLen,
+                                                                    tightUncompBuf.data(), uncompressedBytes)) {
+                                        return;
+                                    }
+                                }
+
+                                std::vector<char> rawPixels(static_cast<size_t>(rw) * rh * 4);
+                                uint32_t* dst = reinterpret_cast<uint32_t*>(rawPixels.data());
+                                bool decodeOk = false;
+                                if (filterId == Rfb::TIGHT_FILTER_COPY) {
+                                    decodeOk = Rfb::TightDecoder::DecodeCopy24(tightUncompBuf.data(), uncompressedBytes, rw, rh, dst);
+                                } else if (filterId == Rfb::TIGHT_FILTER_PALETTE) {
+                                    decodeOk = Rfb::TightDecoder::DecodePalette24(tightUncompBuf.data(), uncompressedBytes, palette, numColors, rw, rh, dst);
+                                } else if (filterId == Rfb::TIGHT_FILTER_GRADIENT) {
+                                    decodeOk = Rfb::TightDecoder::DecodeGradient24(tightUncompBuf.data(), uncompressedBytes, rw, rh, dst);
+                                }
+                                if (!decodeOk) return;
+
+                                PendingRect rect;
+                                rect.kind = PendingRect::Kind::Raw;
+                                rect.delta = { (int32_t)rx, (int32_t)ry, (int32_t)rw, (int32_t)rh };
+                                rect.data = std::move(rawPixels);
+                                update.rects.push_back(std::move(rect));
                             } else {
-                                // Server đang gửi định dạng nén zlib/palette (TightVNC)
+                                // Sub-encoding Tight không được hỗ trợ
                                 return;
                             }
                         } else if (enc == Rfb::ENCODING_RAW) {

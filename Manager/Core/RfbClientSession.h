@@ -70,12 +70,12 @@ namespace RfbClient {
     void ClearMediaEncryption();
 
     /**
-     * @brief Sets compatibility mode (Raw Encoding) for generic VNC servers like TightVNC.
+     * @brief Sets VNC compatibility mode (Tight JPEG/zlib + Raw fallback) for generic VNC servers like TightVNC/TigerVNC.
      */
     void SetCompatibilityMode(bool enableRawOnly);
 
     /**
-     * @brief Checks if compatibility mode (Raw Encoding) is enabled.
+     * @brief Checks if VNC compatibility mode (Tight JPEG/zlib + Raw fallback) is enabled.
      */
     bool IsCompatibilityMode();
 
